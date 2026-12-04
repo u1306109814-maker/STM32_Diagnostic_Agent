@@ -1,0 +1,19 @@
+# Python 虚拟环境与构建产物
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.pytest-user-tmp/
+.coverage
+htmlcov/
+
+# 本地环境变量含 LLM、Embedding 和 Rerank 凭据。仅保留空凭据模板。
+.env
+.env.*
+!.env.example
+logs/
+data/indexes/
+data/chroma_db/
