@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from stm32_diagnostic_agent.exceptions import ErrorKind
 from stm32_diagnostic_agent.rag.hybrid import HybridRetriever, Mode, RankedScore
 from stm32_diagnostic_agent.rag.rerank_settings import ResultControls
 from stm32_diagnostic_agent.rag.reranker import RerankError, RerankScore, Reranker
@@ -31,6 +32,8 @@ class ControlledResults:
     status: Literal["applied", "disabled", "empty", "fallback"]
     error_code: str | None = None
     error_message: str | None = None
+    error_kind: ErrorKind | None = None
+    error_status_code: int | None = None
 
 
 def _validate_scores(rows: Sequence[RerankScore], count: int) -> dict[int, float]:
@@ -73,7 +76,7 @@ class RerankedRetriever:
             return ControlledResults([], [], [], 0, "empty")
         ranked = before
         status = "disabled"
-        error_code = error_message = None
+        fallback = None
         if self.controls.enabled and self.reranker is not None:
             try:
                 rows = self.reranker.rerank(query.strip(), [item.hit.text for item in before])
@@ -88,7 +91,7 @@ class RerankedRetriever:
                 if self.controls.on_error == "raise":
                     raise
                 status = "fallback"
-                error_code, error_message = error.code, str(error)
+                fallback = error
         selected = []
         seen = set()
         used_chars = 0
@@ -106,4 +109,9 @@ class RerankedRetriever:
             used_chars += len(text)
             if len(selected) == self.controls.top_k:
                 break
-        return ControlledResults(before, ranked, selected, used_chars, status, error_code, error_message)
+        if fallback is not None:
+            return ControlledResults(
+                before, ranked, selected, used_chars, status, fallback.code, str(fallback),
+                fallback.kind, fallback.status_code,
+            )
+        return ControlledResults(before, ranked, selected, used_chars, status)

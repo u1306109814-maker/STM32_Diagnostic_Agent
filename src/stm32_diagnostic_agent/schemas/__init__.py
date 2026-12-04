@@ -1,1 +1,5 @@
-"""预留 Pydantic 数据模型与结构化输出模块；当前未定义诊断字段或校验规则。"""
+"""公开结构化诊断报告的数据模型。"""
+
+from stm32_diagnostic_agent.schemas.diagnosis import DeviceReading, DiagnosisAnalysis, DiagnosisReport
+
+__all__ = ["DeviceReading", "DiagnosisAnalysis", "DiagnosisReport"]

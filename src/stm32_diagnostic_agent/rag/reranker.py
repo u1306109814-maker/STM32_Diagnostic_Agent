@@ -6,16 +6,13 @@ from typing import Protocol
 
 import httpx
 
+from stm32_diagnostic_agent.exceptions import ErrorKind, RequestError
+from stm32_diagnostic_agent.execution import request_failure, request_with_retry
 from stm32_diagnostic_agent.rag.rerank_settings import CohereSettings
 
 
-class RerankError(RuntimeError):
-    """可公开报告的重排序错误，code 标记失败类型。"""
-
-    def __init__(self, message: str, *, code: str) -> None:
-        """保存安全错误说明和类型。"""
-        super().__init__(message)
-        self.code = code
+class RerankError(RequestError):
+    """可公开报告的重排序错误，保留现有降级分类码。"""
 
 
 @dataclass(frozen=True)
@@ -52,21 +49,30 @@ class _HttpReranker:
         """提交查询与全部候选正文，提取原始索引及相关性分数。"""
         if not documents:
             return []
-        try:
+        def request(timeout: float | None) -> httpx.Response:
+            """发送一条请求，用 HTTP 状态决定是否可重试。"""
             response = self.client.post(
                 f"{str(self.settings.base_url).rstrip('/')}{self.endpoint}",
                 headers={"Authorization": f"Bearer {self.settings.api_key.get_secret_value()}"},
                 json={"model": self.settings.model, "query": query, "documents": list(documents),
                       "top_n": len(documents)},
-                timeout=self.settings.timeout, follow_redirects=False,
+                timeout=self.settings.timeout if timeout is None else timeout, follow_redirects=False,
             )
             response.raise_for_status()
-        except httpx.TimeoutException:
-            raise RerankError(f"{self.provider} Rerank 请求超时", code="timeout") from None
-        except httpx.HTTPStatusError as error:
-            raise RerankError(f"{self.provider} Rerank 返回 HTTP {error.response.status_code}", code="http_status") from None
-        except httpx.HTTPError:
-            raise RerankError(f"{self.provider} Rerank 请求失败", code="request") from None
+            return response
+
+        try:
+            response = request_with_retry("rerank", self.settings.timeout, request)
+        except httpx.HTTPError as error:
+            failure = request_failure(error)
+            if failure.kind == ErrorKind.TIMEOUT and failure.status_code is None:
+                code = "timeout"
+            else:
+                code = "http_status" if failure.status_code is not None else "request"
+            raise RerankError(
+                f"{self.provider} Rerank 请求失败", code=code, kind=failure.kind,
+                original_type=type(error).__name__, status_code=failure.status_code,
+            ) from None
         try:
             rows = response.json()["results"]
             if not isinstance(rows, list):

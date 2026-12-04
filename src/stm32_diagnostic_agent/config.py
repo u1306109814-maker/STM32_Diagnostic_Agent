@@ -47,12 +47,8 @@ class LLMSettings(BaseModel):
         return value
 
 
-def load_settings(env_file: str | Path | None = ".env") -> LLMSettings:
-    """读取指定 .env（默认当前目录），再由进程环境覆盖；返回校验后的配置。
-
-    env_file=None 时仅读进程环境。文件不存在时允许仅使用环境变量；
-    文件读取失败或配置不合法时抛出 ConfigurationError，不回显输入值。
-    """
+def _read_fields(fields: dict[str, str], env_file: str | Path | None) -> dict:
+    """读取指定变量，由进程环境覆盖 .env，不记录原始值。"""
     values = {}
     if env_file is not None:
         path = Path(env_file)
@@ -65,21 +61,48 @@ def load_settings(env_file: str | Path | None = ".env") -> LLMSettings:
         except (OSError, UnicodeError):
             raise ConfigurationError("无法读取环境配置文件，请检查路径、权限和 UTF-8 编码") from None
 
-    fields = {
-        "api_key": "LLM_API_KEY",
-        "base_url": "LLM_BASE_URL",
-        "model": "LLM_MODEL",
-        "timeout": "LLM_TIMEOUT",
-    }
     config = {}
     for field, variable in fields.items():
         if variable in os.environ:
             config[field] = os.environ[variable]
         elif variable in values:
             config[field] = values[variable]
+    return config
+
+
+def load_settings(env_file: str | Path | None = ".env") -> LLMSettings:
+    """读取聊天设置，允许仅使用进程环境变量，配置错误时不回显输入值。"""
+    fields = {
+        "api_key": "LLM_API_KEY", "base_url": "LLM_BASE_URL", "model": "LLM_MODEL", "timeout": "LLM_TIMEOUT",
+    }
     try:
-        return LLMSettings.model_validate(config)
+        return LLMSettings.model_validate(_read_fields(fields, env_file))
     except ValidationError as error:
         # 不输出 ValidationError 原文或 errors() 的 input 字段。
         invalid = sorted({fields[item["loc"][0]] for item in error.errors()})
         raise ConfigurationError("配置缺失或格式不合法：" + "、".join(invalid)) from None
+
+
+class ExecutionSettings(BaseModel):
+    """Agent 时间预算与单层重试策略，所有时间字段单位为秒。"""
+
+    model_config = ConfigDict(hide_input_in_errors=True, frozen=True, allow_inf_nan=False)
+
+    task_timeout: float = Field(default=120, gt=0)
+    tool_timeout: float = Field(default=30, gt=0)
+    max_retries: int = Field(default=2, ge=0, le=10)
+    retry_base_delay: float = Field(default=0.5, ge=0)
+    retry_max_delay: float = Field(default=8, ge=0)
+    retry_jitter: float = Field(default=0.25, ge=0, le=1)
+    max_repeat_calls: int = Field(default=2, ge=0)
+    max_tool_corrections: int = Field(default=2, ge=0)
+
+
+def load_execution_settings(env_file: str | Path | None = ".env") -> ExecutionSettings:
+    """读取可选 AGENT_* 参数，缺失则使用默认值。"""
+    fields = {field: "AGENT_" + field.upper() for field in ExecutionSettings.model_fields}
+    try:
+        return ExecutionSettings.model_validate(_read_fields(fields, env_file))
+    except ValidationError as error:
+        invalid = sorted({fields[item["loc"][0]] for item in error.errors()})
+        raise ConfigurationError("执行配置格式不合法：" + "、".join(invalid)) from None

@@ -6,20 +6,17 @@ import math
 import httpx
 from langchain_core.embeddings import Embeddings
 from langchain_openai import OpenAIEmbeddings
-from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError
+from openai import APIError, APIStatusError
 
+from stm32_diagnostic_agent.exceptions import BudgetExceeded, ErrorKind, RequestError
+from stm32_diagnostic_agent.execution import request_failure, request_with_retry
 from stm32_diagnostic_agent.rag.settings import EmbeddingSettings
 
 logger = logging.getLogger(__name__)
 
 
-class EmbeddingError(RuntimeError):
-    """安全的 Embedding 错误，code 区分超时、网络、API 与响应格式。"""
-
-    def __init__(self, message: str, *, code: str) -> None:
-        """构造不含原始 SDK 响应或密钥的异常，保存分类码。"""
-        super().__init__(message)
-        self.code = code
+class EmbeddingError(RequestError):
+    """Embedding 错误，保留原 code 和统一错误分类。"""
 
 
 def validate_vectors(vectors: list[list[float]], count: int, dimension: int | None = None) -> int:
@@ -45,7 +42,7 @@ def validate_vectors(vectors: list[list[float]], count: int, dimension: int | No
 
 
 class EmbeddingClient(Embeddings):
-    """LangChain Embeddings 实现；以配置大小同步批处理，不自动重试或下载分词模型。"""
+    """使用 LangChain 同步向量化，在 Agent 任务内按 HTTP 批次重试。"""
 
     def __init__(self, settings: EmbeddingSettings) -> None:
         """按独立设置创建 OpenAIEmbeddings，不发送请求；创建失败抛出安全异常。"""
@@ -66,24 +63,45 @@ class EmbeddingClient(Embeddings):
             return []
         if not isinstance(texts, list) or any(not isinstance(text, str) or not text.strip() for text in texts):
             raise ValueError("Embedding 输入必须是非空文本列表")
+        vectors = []
+        dimension = self.settings.dimension
+        for start in range(0, len(texts), self.settings.batch_size):
+            batch = texts[start:start + self.settings.batch_size]
+            rows = self._embed_batch(batch)
+            dimension = validate_vectors(rows, len(batch), dimension)
+            vectors.extend(rows)
+        return vectors
+
+    def _embed_batch(self, batch: list[str]) -> list[list[float]]:
+        """单次 SDK 批次失败时，只允许重试该批次。"""
+        def request(timeout: float | None) -> list[list[float]]:
+            """转发已有请求超时与当前任务预算中的较小值。"""
+            return self._model.embed_documents(batch, **({"timeout": timeout} if timeout is not None else {}))
+
         try:
-            vectors = self._model.embed_documents(texts)
-        except (APITimeoutError, httpx.TimeoutException):
-            code, message = "timeout", "Embedding 请求超时，请检查网络或 EMBEDDING_TIMEOUT"
-        except (APIConnectionError, httpx.TransportError):
-            code, message = "connection", "Embedding 连接失败，请检查网络和 EMBEDDING_BASE_URL"
-        except APIStatusError as error:
-            code = "authentication" if error.status_code in (401, 403) else ("rate_limit" if error.status_code == 429 else "api_status")
-            message = "Embedding 服务拒绝请求，请检查凭据、权限、额度或模型配置"
-        except (APIError, httpx.HTTPError):
-            code, message = "api_error", "Embedding API 请求失败"
-        except Exception:
-            code, message = "unexpected", "Embedding 调用或响应解析失败，请检查协议兼容性"
-        else:
-            validate_vectors(vectors, len(texts), self.settings.dimension)
-            return vectors
-        logger.error("Embedding 调用失败（%s）", code)
-        raise EmbeddingError(message, code=code) from None
+            return request_with_retry("embedding", self.settings.timeout, request)
+        except BudgetExceeded:
+            raise
+        except Exception as error:
+            failure = request_failure(error)
+            kind = failure.kind
+            if kind in (ErrorKind.AUTHENTICATION, ErrorKind.PERMISSION):
+                code = "authentication"
+            elif kind == ErrorKind.NETWORK:
+                code = "connection"
+            elif kind in (ErrorKind.TIMEOUT, ErrorKind.RATE_LIMIT):
+                code = kind.value
+            elif isinstance(error, APIStatusError):
+                code = "api_status"
+            elif isinstance(error, (APIError, httpx.HTTPError)):
+                code = "api_error"
+            else:
+                code = "unexpected"
+            logger.error("Embedding 调用失败（%s/%s）", code, kind)
+            raise EmbeddingError(
+                "Embedding 请求失败，请按错误分类检查配置、请求及服务状态", code=code, kind=kind,
+                original_type=type(error).__name__, status_code=failure.status_code,
+            ) from None
 
     def embed_query(self, text: str) -> list[float]:
         """满足 LangChain 标准接口，返回单条文本向量；本接口不执行数据库检索。"""

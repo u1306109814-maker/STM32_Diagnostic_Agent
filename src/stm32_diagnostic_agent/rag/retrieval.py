@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
+from stm32_diagnostic_agent.exceptions import BudgetExceeded
 from stm32_diagnostic_agent.rag.embeddings import EmbeddingError
 from stm32_diagnostic_agent.rag.vector_store import ChromaIndex
 
@@ -69,7 +70,7 @@ class VectorRetriever:
             return []
         try:
             vector = self.index.embeddings.embed_query(query.strip())
-        except EmbeddingError:
+        except (EmbeddingError, BudgetExceeded):
             raise
         except Exception:
             raise EmbeddingError("查询文本向量化失败", code="unexpected") from None

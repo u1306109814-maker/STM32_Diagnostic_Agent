@@ -1,5 +1,7 @@
 """管理单个会话的 LangChain 消息及工具结果关联；仅使用内存列表，不负责调用模型。"""
 
+from typing import Literal
+
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 
 
@@ -34,19 +36,26 @@ class MessageManager:
         self._messages.append(message)
         return message
 
-    def add_ai_message(self, message: AIMessage) -> None:
+    def add_ai_message(self, message: AIMessage, *, acknowledge_invalid_calls: bool = False) -> None:
         """原样保存完整 AIMessage，无返回值；检查工具 ID 非空且在本批次中唯一。
 
         若上一批工具结果未补齐或本次有效 tool_calls 缺少可关联 ID，抛出异常，
-        不修改历史。invalid_tool_calls 等字段保留原样，不将无效调用视为可执行请求。
+        不修改历史。默认仅跟踪有效调用。Agent 可显式确认解析失败的请求，
+        前提是它们仍有可回传的 ID、名称和原始参数字符串。
         """
         if not isinstance(message, AIMessage):
             raise TypeError("模型消息必须是完整 AIMessage，不能只传 content")
         if self._pending_tool_calls:
             raise ValueError("工具结果尚未补齐，不能添加模型消息")
         pending = {}
-        for call in message.tool_calls:
-            call_id = call["id"]
+        calls = [*message.tool_calls]
+        if acknowledge_invalid_calls:
+            for call in message.invalid_tool_calls:
+                if not call.get("name") or not isinstance(call.get("args"), str):
+                    raise ValueError("解析失败的工具请求缺少可回传的名称或原始参数")
+            calls.extend(message.invalid_tool_calls)
+        for call in calls:
+            call_id = call.get("id")
             if not isinstance(call_id, str) or not call_id.strip():
                 raise ValueError("工具调用必须包含非空的 id")
             if call_id in pending:
@@ -55,7 +64,9 @@ class MessageManager:
         self._messages.append(message)
         self._pending_tool_calls = pending
 
-    def add_tool_result(self, content: str, *, tool_call_id: str) -> ToolMessage:
+    def add_tool_result(
+        self, content: str, *, tool_call_id: str, status: Literal["success", "error"] = "success",
+    ) -> ToolMessage:
         """按当前待完成 ID 添加工具结果，返回带关联 ID 和工具名的 ToolMessage。
 
         允许空结果文本；未知、已完成或属于其他会话的 ID 均拒绝写入。
@@ -71,6 +82,7 @@ class MessageManager:
             content=content,
             tool_call_id=tool_call_id,
             name=self._pending_tool_calls[tool_call_id],
+            status=status,
         )
         self._messages.append(message)
         del self._pending_tool_calls[tool_call_id]

@@ -1,0 +1,8 @@
+{
+  "simulated": true,
+  "devices": [
+    {"device_id": "SIM-001", "device_name": "控制板 A", "state": "normal", "temperature_c": 25.4, "voltage_v": 3.3, "fault_code": "NONE"},
+    {"device_id": "SIM-002", "device_name": "控制板 B", "state": "fault", "temperature_c": 87.6, "voltage_v": 2.8, "fault_code": "MOCK_OVERTEMP"},
+    {"device_id": "SIM-003", "device_name": "采集板 C", "state": "fault", "temperature_c": 31.0, "voltage_v": 2.5, "fault_code": "MOCK_UNDERVOLT"}
+  ]
+}

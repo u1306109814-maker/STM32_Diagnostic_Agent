@@ -1,1 +1,5 @@
-"""预留 Agent Loop 模块；后续组织模型、消息与工具调用流程，当前无循环。"""
+"""公开单任务 Agent 执行循环及执行结果。"""
+
+from stm32_diagnostic_agent.agent.loop import AgentLoop, AgentResult, ToolTrace
+
+__all__ = ["AgentLoop", "AgentResult", "ToolTrace"]

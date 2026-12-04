@@ -1,1 +1,5 @@
-"""预留工具管理与 Tool Calling 模块；后续仅使用模拟设备数据，当前无工具。"""
+"""模拟设备、知识检索与工具注册。"""
+
+from stm32_diagnostic_agent.tools.registry import ToolRegistry
+
+__all__ = ["ToolRegistry"]

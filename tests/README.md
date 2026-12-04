@@ -5,8 +5,8 @@
 第 4.1 步新增 `test_rag.py`，验证多格式文档加载、切分、重叠、位置 Metadata、
 稳定 ID、重复输入去重、明确芯片配置及错误处理；PDF 为测试内生成的临时合成资料。
 第 4.2 步新增独立向量配置/SDK 协议和安全异常测试、真实 Chroma 本地持久化测试及建库入口离线测试。
-所有测试仅使用 Mock 或内存 HTTP 响应；fixture 清理 LLM 配置变量并阻断真实 socket 连接。
-无需真实密钥，不读取项目 .env，不连接硬件。
+外部服务使用 Mock 或内存 HTTP 响应。文档与索引集成测试使用本地模拟资料和临时真实 Chroma。
+fixture 清理 LLM 配置变量并阻断真实 socket 连接。测试配置使用夹具，无需真实密钥或硬件。
 
 安装开发依赖后使用：
 
@@ -136,3 +136,97 @@ Top K、原始平方 L2 距离、阈值边界、过滤交集、旧库重开、�
 
 核对回答引用的编号及 `citations.cited` 的源文件、块 ID 和位置，确认它们与
 `context.sources` 对应。可添加 `--show-retrieval` 查看被筛选的候选及重排序结果。
+
+第 5 步验证注册表、参数约束、模拟设备、临时 Chroma 知识检索、模型绑定和 CLI。
+工具选择的离线协议测试通过内存 HTTP 模拟供应商响应。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_tool_registry.py tests/test_tool_selection.py
+```
+
+真实工具选择沿用现有 LLM 配置。核对返回的 `name`、`args` 和 `id`。
+
+```powershell
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.tools.check select "请用工具读取模拟设备 SIM-002 的温度。"
+```
+
+第 6 步离线覆盖直接回答、单工具、同轮多个工具、多轮循环、知识证据、失败回执、非法 ID、
+执行上限及终端输出。内存 HTTP 额外核对实际请求里的 assistant 调用与 tool 回执 ID。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_agent_loop.py
+```
+
+真实联调使用现有 LLM、Embedding、Chroma 和启用时的 Rerank 配置。核对 JSON 中的轨迹、
+模拟读数和知识块来源：
+
+```powershell
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.agent.run "请查控制板 B 的编号并读取模拟温度和故障码，再用知识工具检索启动无输出的模拟资料并说明来源。" --verbose
+```
+
+## 第 7 步 结构化诊断报告
+
+离线测试使用真实本地模拟设备工具、替换后的知识检索和模型响应。
+MockTransport 核对 JSON 模式实际请求参数，并覆盖拒绝、超时、非完整 JSON 和截断。
+还验证多设备归属、冲突读数、缺失数据、跨轮次来源去重、非法引用、枚举校验及 Agent 上限。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_diagnosis.py
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+真实联调从项目根目录运行，使用现有聊天模型、Embedding、Chroma 及启用时的 Rerank 配置。
+
+```powershell
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.agent.diagnose "请查模拟设备控制板 B 的编号，分别读取其温度、电压和故障码，再用 search_knowledge 检索 STM32 启动后没有输出的模拟资料，综合诊断并给出排查建议。" --structured-method json_mode
+```
+
+核对 `devices` 和 `observations`，控制板 B 的模拟编号为 `SIM-002`，温度 `87.6`，
+电压 `2.8`，故障码 `MOCK_OVERTEMP`。核对 `analysis.reference_ids` 与 `references`
+的编号、Chunk ID、原始位置一致。若为 `partial` 或 `failed`，查看 `issues`、
+`citation_status`、`error_code`，并确认不可用读数保留 `null`。
+
+## 第 8 步 异常处理与安全退出
+
+执行以下命令查看离线模拟场景的请求重试和 Agent 退出轨迹。时钟、等待和 HTTP 响应均由测试控制。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_execution.py -o log_cli=true --log-cli-level=INFO
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+断言覆盖 HTTP 请求次数、SDK 无叠加重试、退避与 Retry-After、永久错误、参数纠错、
+重复调用、预算耗尽、同步工具迟到回执、Rerank 降级、结构化校验及错误脱敏。
+
+真实回归从项目根目录执行，使用已验证的模型和知识库。
+
+```powershell
+$task = '请查模拟设备控制板 B 的编号，分别读取其温度、电压和故障码，再用 search_knowledge 检索 STM32 启动后没有输出的模拟资料，综合诊断并给出排查建议。'
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.agent.run $task --verbose
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.agent.diagnose $task --structured-method json_mode
+```
+
+核对两条命令的状态、工具轨迹、模拟读数和来源。正常情况下 `retry_attempts` 为 0。
+若环境已有较短的预算，检查超限结果是否保留已获取的证据，并通过 `error_code` 区分退出原因。
+
+## 第 9 步 综合验收
+
+全量测试覆盖阶段一功能。单独运行综合用例可检查建库、Chroma 重开、独立 RAG 引用和
+Agent 结构化报告。该组还覆盖不存在的设备、无知识命中、退出码和已知读数保留。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m pytest -q tests/test_stage_one_acceptance.py
+.\.venv\Scripts\python.exe -m compileall -q src tests
+.\.venv\Scripts\python.exe -m pip check
+```
+
+如默认 pytest 临时目录有权限冲突，使用本次独立目录，可关闭 pytest 缓存。
+
+```powershell
+$testRoot = Join-Path $env:TEMP ('stm32-stage1-' + [guid]::NewGuid().ToString('N'))
+.\.venv\Scripts\python.exe -m pytest -q --basetemp $testRoot -p no:cacheprovider
+```
+
+真实接口只需执行 [README 的综合验证](../README.md#从配置到故障诊断) 中的两条调用。
+验收证据和覆盖表见 [阶段一验收报告](../docs/阶段一验收报告.md)。

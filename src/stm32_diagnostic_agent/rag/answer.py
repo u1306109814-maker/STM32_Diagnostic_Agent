@@ -102,6 +102,8 @@ class RAGAnswerer:
         diagnostics = replace(diagnostics, prompt_chars=sum(len(message.content) for message in messages))
         try:
             response = self.invoke(messages)
+            if response.response_metadata.get("finish_reason") in ("length", "content_filter"):
+                raise LLMError("模型回答未完整结束", code="incomplete_answer")
             answer = response.text.strip()
             if not answer:
                 raise LLMError("模型未返回文本回答", code="empty_answer")

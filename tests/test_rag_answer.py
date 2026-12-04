@@ -209,6 +209,16 @@ def test_llm_failure_keeps_sources(routes, error, code):
     assert "秘密" not in output.answer
 
 
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_incomplete_answer_with_citation_is_not_reported_as_success(routes, reason):
+    """文本即使含有合法引用，截断或过滤后的生成也不能视为完成。"""
+    _, _, hybrid = routes
+    invoke = Mock(return_value=AIMessage(content="模拟说明 [S1]", response_metadata={"finish_reason": reason}))
+    output = RAGAnswerer(RerankedRetriever(hybrid, ResultControls()), invoke).ask("问题")
+    assert output.status == "failed" and output.diagnostics.error_code == "incomplete_answer"
+    assert output.citations.status == "not_checked" and len(output.citations.uncited) == 2
+
+
 def test_cli_modes_filters_and_optional_details(routes, monkeypatch, capsys):
     """验证 CLI 复用已配置的 LLM，支持单路、过滤、上下文及检索开关。"""
     vector, keyword, hybrid = routes

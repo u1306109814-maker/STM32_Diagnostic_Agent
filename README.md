@@ -1,8 +1,45 @@
 # STM32 智能故障诊断 Agent
 
 用于学习 Python、RAG、Tool Calling、Messages、Pydantic、Structured Output 和异常处理。
-当前完成第 4.6 步，支持用已有知识库生成带可追溯引用的 RAG 回答。
-支持以配置切换兼容 OpenAI Chat Completions 协议的供应商和模型。
+阶段一已完成模拟设备工具、独立 RAG 问答、Agent 循环、结构化诊断和执行控制。
+验收结果、核心接口与维护边界见 [阶段一验收报告](docs/阶段一验收报告.md)。
+
+## 从配置到故障诊断
+
+1. 在项目根目录准备 Python 3.12 或更高版本。已有可用的 `.venv` 时可直接安装项目依赖。
+
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+   .\.venv\Scripts\python.exe -m pip check
+   ```
+
+   如果根目录还没有 `.env`，执行 `Copy-Item .env.example .env`，再编辑本地文件。
+   `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL` 对应支持 Tool Calling 和所选结构化输出方式的聊天模型。
+   `EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`EMBEDDING_MODEL` 对应独立的向量模型。
+   知识库默认使用 `data/chroma_db/`。如需重排，配置 `RERANK_ENABLED=true` 及对应供应商的密钥、地址和模型。
+   进程环境覆盖同名 `.env` 项，执行预算默认值见第 8 步。
+
+2. 首次使用时建立知识库。已有同配置、同知识目录的索引时可直接查询。
+   建库将目标 Collection 同步为输入目录的完整快照，移除已不在输入目录的旧块。
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m stm32_diagnostic_agent.rag.build build --knowledge-dir data/knowledge
+   ```
+
+3. 运行两条代表性的真实接口验证。第一条只走独立 RAG，第二条验证 Agent、模拟设备、知识检索和结构化报告。
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m stm32_diagnostic_agent.rag.ask "根据模拟资料，启动后没有输出时记录了什么？" --source simulated_startup.md --show-context
+   $task = '查模拟设备控制板 B 的编号，分别读取温度、电压和故障码，再用 search_knowledge 查询 simulated_startup.md，综合诊断并给出排查建议。'
+   .\.venv\Scripts\python.exe -m stm32_diagnostic_agent.agent.diagnose $task --structured-method json_mode
+   ```
+
+   核对独立 RAG 的 `citations.cited` 与上下文映射，再核对报告的 `SIM-002`、
+   `87.6 °C`、`2.8 V`、`MOCK_OVERTEMP` 和 `references`。
+   报告退出码 0、2、1 分别表示完整、部分、失败或超限。
+   如需查看自然语言结果及完整工具回执摘要，可以用 `agent.run $task --verbose` 替换第二条命令。
+   相关测试和本地离线命令见 [测试说明](tests/README.md)。
 
 ## Directory
 
@@ -14,19 +51,21 @@ STM32_Diagnostic_Agent/
 ├── pyproject.toml                 # 包元数据、依赖及 pytest 配置
 ├── README.md
 ├── docs/
-│   └── 交接记录.md                 # 修改范围、验证结果及未完成事项
+│   ├── 交接记录.md                 # 修改范围、验证结果及未完成事项
+│   └── 阶段一验收报告.md           # 架构、覆盖矩阵与维护边界
 ├── data/
 │   ├── knowledge/                 # 知识原始资料；附带少量标记为模拟的资料
 │   │   ├── README.md
 │   │   ├── simulated_startup.md
 │   │   └── simulated_faults.txt
 │   ├── chroma_db/                 # 运行建库后生成，已忽略，不纳入版本管理
-│   └── mock/README.md             # 后续模拟设备数据
+│   └── mock/                     # 模拟设备快照及说明
 ├── src/stm32_diagnostic_agent/
 │   ├── __init__.py
 │   ├── __main__.py                # 仅打印初始化状态
 │   ├── config.py                  # 环境变量、.env 读取与 Pydantic 校验
-│   ├── exceptions.py              # 配置及 LLM 安全异常
+│   ├── exceptions.py              # 安全异常与统一错误类型
+│   ├── execution.py               # 任务预算、请求计数与退避重试
 │   ├── llm/
 │   │   ├── __init__.py            # 导出 LLMClient、create_chat_model
 │   │   ├── client.py              # 创建 ChatOpenAI，同步调用并保留 AIMessage
@@ -54,13 +93,13 @@ STM32_Diagnostic_Agent/
 │   │   ├── citations.py          # 引用编号校验
 │   │   ├── answer.py             # RAGAnswerer 与结果结构
 │   │   └── ask.py                # RAG 问答联调入口
-│   ├── tools/__init__.py          # 后续注册工具及处理工具调用
+│   ├── tools/                    # 模拟设备、知识检索、注册表及验证入口
 │   ├── messages/
 │   │   ├── __init__.py            # 导出 MessageManager
 │   │   ├── manager.py            # 内存历史、完整消息与工具 ID 关联
 │   │   └── chat.py               # 固定两轮对话的手动验证入口
-│   ├── agent/__init__.py          # 后续编排 Agent Loop
-│   └── schemas/__init__.py        # 后续 Pydantic 模型与结构化输出
+│   ├── agent/                    # 执行循环、报告生成与 CLI
+│   └── schemas/                  # Pydantic 诊断事实、分析和最终报告
 └── tests/
     ├── conftest.py                # 清理配置变量，阻断真实网络
     ├── test_config.py             # 配置校验、优先级及脱敏
@@ -76,6 +115,7 @@ STM32_Diagnostic_Agent/
     ├── test_rag_hybrid.py          # 关键词、同步、融合和对比入口测试
     ├── test_rag_rerank.py          # 重排协议、结果控制和降级测试
     ├── test_rag_answer.py          # 上下文、引用、联调及异常测试
+    ├── test_stage_one_acceptance.py # 临时 Chroma + CLI 综合验收
     └── README.md
 ```
 
@@ -736,6 +776,193 @@ API 可能按模型限制截断很长的输入，返回的本地块正文仍保�
 可用 `--max-context-chars` 覆盖完整参考资料字符预算。命令在生成或检索失败、引用非法或
 普通回答缺少引用时返回 1。资料不足是可处理结果，引用状态正常时返回 0。
 默认输出不展示完整检索明细和上下文，增加对应开关时会显示本地资料正文。
+
+## Tool Definition and Registry
+
+`create_tool_registry()` 用 LangChain `StructuredTool` 注册五个工具。
+名称和描述来自工具定义，参数来自带类型、约束和描述的 Pydantic 模型。
+`schema` 命令调用 LangChain 的 `convert_to_openai_tool()` 查看模型收到的工具结构。
+
+| 工具 | 参数与返回 |
+| --- | --- |
+| `get_device_id` | `device_name` 为完整模拟设备名称，返回编号、名称及模拟状态 |
+| `read_temperature` | `device_id` 格式为 `SIM-001`，返回 `temperature_c`，单位 °C |
+| `read_voltage` | 同一编号格式，返回 `voltage_v`，单位 V |
+| `read_fault_code` | 同一编号格式，返回模拟 `fault_code`，`NONE` 表示样例无故障 |
+| `search_knowledge` | 必填 `query`，可选 `mode`（默认 hybrid，可选 vector 或 keyword）、`chip_model`、`file_type`、`source` |
+
+`data/mock/devices.json` 的顶层包含 `simulated: true` 和 `devices` 数组。
+设备记录包含 `device_id`、`device_name`、`state`、`temperature_c`、`voltage_v`
+和 `fault_code`。控制板 A 为正常样例，控制板 B 和采集板 C 为不同异常样例。
+读数和故障代码仅演示模拟查询。名称或合法编号未找到时返回 `status: not_found`。
+设备结果均带 `simulated: true`。
+
+`ToolRegistry.register()` 注册工具，`get()` 查找，`contains()` 检查存在性，
+`remove()` 移除，`list_tools()` 返回能直接交给 `bind_tools()` 的列表。
+名称规则为小写字母开头，最多 64 字符，可含小写字母、数字及下划线。非法名称或重名
+抛 `ValueError`，按名称查找或移除未注册项抛 `KeyError`。
+
+`search_knowledge` 打开第 4 步已准备的 Chroma，复用 HybridRetriever、
+Rerank 和结果控制。过滤为精确匹配，多个条件取交集。
+输出 `status`、`mode`、`rerank_status`、`rerank_error_code`、`used_chars` 和
+`results`。每条 `results[].hit` 含 Chunk ID、原文、Metadata、原始检索分数及类型，
+外层保留名次与可用的重排分。该工具到原始证据块为止。生成式问答仍由原 `rag.ask` 提供。
+
+`LLMClient.invoke(messages, tools=registry.list_tools())` 在该请求上使用
+`ChatOpenAI.bind_tools()`，并返回完整 `AIMessage`。
+`select` 检查并展示 `tool_calls` 的 `name`、`args`、`id`，
+使用现有 `LLM_*` 配置和支持 Tool Calling 的模型。模型调用请求与工具执行是分开的，
+其中直接执行只由手动 `call` 命令触发。模型没有选择工具或选择无效时，`select` 返回 1。
+
+```powershell
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.tools.check list
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.tools.check schema read_temperature
+'{"device_id":"SIM-002"}' | .\.venv\Scripts\python.exe -m stm32_diagnostic_agent.tools.check call read_temperature --args -
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.tools.check select "请用工具读取模拟设备 SIM-002 的温度。"
+```
+
+使用 `call search_knowledge` 时沿用现有库及 `EMBEDDING_*`、`RERANK_*` 配置。
+`--args -` 从标准输入接收 JSON 参数。只有实际调用知识库工具才读取对应检索配置。
+
+## Agent Loop
+
+`AgentLoop(llm, registry, system_message=..., max_rounds=8, max_tool_calls=16).run(task)`
+创建独立的 `MessageManager`，保存系统消息和用户任务。每轮调用现有 `LLMClient` 并绑定注册工具，
+保留原始 `AIMessage` 和它的调用及元数据。Python 按本轮请求顺序从注册表查找工具并执行，
+由 LangChain 工具校验 Pydantic 参数。完整工具 JSON 通过 `ToolMessage` 回传，
+`tool_call_id` 使用原始调用 ID。当前批次全部补齐后，模型才收到完整历史并继续。
+无工具请求且有完整文本时，Agent 返回最终回答。
+
+四个设备工具读取本地模拟数据，`search_knowledge` 返回第 5 步保存的证据块和 Metadata。
+模型可基于这些结果分析。独立的带编号引用问答仍用 `rag.ask`。
+
+| 结果字段 | 含义 |
+| --- | --- |
+| `status` / `answer` | `completed`、`failed` 或 `limit_reached`，完成时提供最终文本 |
+| `model_rounds` | 实际尝试的模型请求轮数，包含失败请求 |
+| `tool_calls` | 已处理的工具请求数，包含未知工具、非法参数和执行失败 |
+| `trace` | 每条请求的轮次、关联 ID、注册工具名、脱敏参数、状态和错误分类 |
+| `messages` | Python 接口保留完整历史及工具 JSON，非法关联的响应另存于 `rejected_response` |
+| `error_code` / `error_message` | 失败或上限退出原因 |
+
+有合法关联的未知工具、参数错误、工具执行失败会收到同一 ID 的错误 `ToolMessage`，
+其余同轮请求继续处理。SDK 标记为解析失败的请求若仍有完整关联，也会收到错误回执。
+缺失或重复 ID 等无法关联的问题在整批执行前终止。模型异常、空回答和已识别的截断返回失败。
+最后一轮仍要求工具或整批请求超出工具额度时，跳过整批并返回 `limit_reached`，
+轨迹标记为 `skipped`，不计入已处理工具数。工具次数刚好用完时，剩余模型轮次仍可生成最终回答。
+
+从项目根目录运行真实联调。沿用支持工具调用的生成模型配置和已建好的知识库：
+
+```powershell
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.agent.run "先查模拟设备控制板 B 的编号，再读取温度、电压和故障码。请用 search_knowledge 检索启动后没有输出的模拟资料，综合结果并说明来源。" --verbose
+```
+
+`--max-rounds` 和 `--max-tool-calls` 覆盖默认上限。标准输出为 JSON，展示回答、工具轨迹、
+模拟读数和检索位置。 `--verbose` 在标准错误显示轮次、工具名、调用 ID、脱敏参数和状态。
+自由文本参数保留在内存原始消息中，日志只展示字段和安全摘要。退出码 0 表示收到最终回答，1 表示失败或达到上限。
+
+## 结构化故障诊断报告
+
+`DiagnosisReporter(llm, method="json_mode").generate(agent_result)` 接收一次已有
+`AgentLoop.run(task)` 的结果。报告从消息中按调用 ID 和工具名读取成功回执，
+比对设备编号或名称，按设备聚合读数。相同读数合并，冲突字段置为 `null`，
+各次原始观测和冲突原因留在报告中。报告阶段使用同一个 LLM 发起至多一次逻辑分析调用，
+临时 HTTP 错误按第 8 步策略重试。报告直接复用已有工具和检索结果。
+
+| JSON 字段 | 职责 |
+| --- | --- |
+| `status` / `agent_status` | 报告状态与原 Agent 退出状态独立记录 |
+| `simulated` / `devices` | 模拟数据标识、按编号聚合的名称、状态、摄氏温度、伏特电压和故障码 |
+| `observations` | 单次成功工具读数、工具名称和原调用 ID |
+| `analysis` | 模型生成的风险等级、可能原因、排查建议、总结及参考编号。风险为 `unknown`、`low`、`medium` 或 `high` |
+| `references` | 经程序验证的实际引用，每项含任务编号、Chunk ID 及原始 Metadata |
+| `data_insufficient` / `issues` | 证据不足标志和可定位的冲突、无效或失败回执 |
+| `citation_status` / `invalid_reference_ids` / `error_code` | 引用校验状态、格式合法但不存在的编号及失败分类 |
+
+跨轮次按 Chunk ID 去重后统一分配 `S1`、`S2` 等编号。同 ID 对应不同内容或来源时剔除。
+模型收到问题、设备事实和带编号的证据正文。最终的文件位置、页码和行号只从本地
+Metadata 映射恢复。程序校验声明的编号和分析正文中的引用编号。编号可验证来源关联，
+结论是否受到正文支持仍需人工核对。模拟风险是模型分析。
+
+默认的 `json_mode` 使用 DeepSeek Chat Completions 的 JSON Output 协议
+`response_format={"type":"json_object"}`，提示词给出 JSON 示例，响应经 LangChain 和本地
+Pydantic 解析。沿用已有的 `LLM_*` 配置。其他供应商需确认具体模型支持所选方式，
+支持函数工具参数生成的模型可显式选择 `--structured-method function_calling`。
+函数方式这里只用于解析报告参数，不调度业务工具。服务拒绝时报告错误，不自动切换方式。
+[DeepSeek JSON Output 文档](https://api-docs.deepseek.com/guides/json_mode/)
+
+读数缺失、证据为空或报告未引用已有证据时，按实际情况输出 `partial`，生成的分析风险置为
+`unknown`。设备和知识证据均为空时跳过报告请求。Agent 失败或触及上限时沿用原状态，
+保留已收集的事实。报告请求失败、结构校验失败或包含非法引用时保留事实，
+输出 `failed`，`analysis` 为 `null`。
+
+从项目根目录执行完整联调，沿用支持 Tool Calling 和 JSON Output 的模型、
+现有 Embedding 配置、已建 Chroma 库及启用时的 Rerank 配置。
+
+```powershell
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.agent.diagnose "请查模拟设备控制板 B 的编号，分别读取其温度、电压和故障码，再用 search_knowledge 检索 STM32 启动后没有输出的模拟资料，综合诊断并给出排查建议。" --structured-method json_mode
+```
+
+标准输出为格式化 JSON。退出码 `0` 表示报告完整，`2` 表示证据或报告不完整，
+`1` 表示失败或达到 Agent 上限。普通 `agent.run` 和独立 `rag.ask` 仍可分别运行。
+
+## 第 8 步 异常处理与安全退出
+
+现有 LLM、Embedding、Rerank 客户端保留各自的异常及历史 `code`。
+新增 `kind` 区分错误类别。例如 HTTP 401 与 403 的旧 `code` 都可能是
+`authentication`，但 `kind` 分别为 `authentication` 和 `permission`。
+诊断字段只保存底层异常类型名、HTTP 状态和受控错误码。日志不会记录请求头、响应正文或底层异常堆栈。
+
+| 类别 | 处理 |
+| --- | --- |
+| `configuration`、`authentication`、`permission` | 不重试。模型请求或未降级的工具依赖触发失败退出 |
+| 临时 `network`、`timeout`、`rate_limit`、`server` | 只重试安全的推理请求。覆盖可恢复的连接错误、请求超时、HTTP 408、429、500、502、503、504。已识别的证书错误及明确的额度耗尽不重试 |
+| `invalid_arguments`、`unknown_tool` | 以关联的错误 ToolMessage 回传。参数错误允许模型在纠错额度内重新提交修正后的请求 |
+| `structured_output` | 格式不支持、解析失败或校验失败时报告失败，保留工具事实。后续尝试需来自新的任务 |
+| `budget` | 停止发起新调用，给同批未执行请求补上带原调用 ID 的错误 ToolMessage，保留已获得的事实和轨迹 |
+
+`AgentLoop` 使用单调时钟管理整个任务和每次工具调用的预算。
+每次 SDK/HTTP 尝试使用服务自身超时与剩余预算中的较小值。ChatOpenAI 和 OpenAIEmbeddings
+的 SDK 重试设置为 0，Rerank 的 HTTP 适配器也只由任务层重试。重试范围仅包含聊天推理、单个
+Embedding HTTP 批次和一次 Rerank 评分请求。这些请求没有设备或索引写入副作用，但重试可能增加 API 费用。
+独立 LLM、Embedding 与 Rerank 命令保持原有的无自动重试行为。
+
+退避为 `base × 2^(重试序号-1)`，乘以 `1 + jitter × U[0,1)` 后受最大等待限制。
+遇到 429 时优先满足有效的 `Retry-After`（秒数或 HTTP 日期）。如果服务器要求的延时超过
+等待上限，或等完已没有任务或工具预算，则保留原请求错误并停止重试。
+Rerank 的 `RERANK_ON_ERROR=rrf` 仍会显式降级，并通过 `rerank_status` 和错误分类报告。
+
+工具在调用线程内同步执行。预算可阻止新调用，也可缩短嵌套 HTTP 的阶段超时。
+已经阻塞的本地工具、数据库操作或底层传输可能在截止时间后才返回。SDK 超时按连接、读取等阶段生效。
+若工具迟到但成功，保留该回执，任务状态仍为 `limit_reached`，其余请求以错误回执结束。
+
+| 新环境变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| `AGENT_TASK_TIMEOUT` | 120 秒 | 整个任务预算，诊断 CLI 的结构化报告调用共享该预算 |
+| `AGENT_TOOL_TIMEOUT` | 30 秒 | 每次同步工具调用预算 |
+| `AGENT_MAX_RETRIES` | 2 | 每条可重试 HTTP 请求的额外尝试数，0 关闭 |
+| `AGENT_RETRY_BASE_DELAY` | 0.5 秒 | 首次重试基础延迟 |
+| `AGENT_RETRY_MAX_DELAY` | 8 秒 | 每次退避的等待上限 |
+| `AGENT_RETRY_JITTER` | 0.25 | 乘法抖动比例，范围 0～1，0 关闭 |
+| `AGENT_MAX_REPEAT_CALLS` | 2 | 同工具名和同参数最多执行次数，0 关闭。JSON 对象按键排序，数组顺序和参数值保留 |
+| `AGENT_MAX_TOOL_CORRECTIONS` | 2 | 每次任务允许反馈参数错误后继续请模型修正的次数 |
+
+命令行从进程环境及 `.env` 读取上述设置，Python 调用可传入 `ExecutionSettings`。
+默认的 8 轮模型请求和 16 条工具请求上限继续有效。纠错请求计入工具次数，
+被跳过的请求只记录轨迹。模型最终给出文本，但仍有未恢复的工具错误时，
+状态为 `failed`，错误码为 `unresolved_tools`，同时保留文本和已取得的证据。
+
+`model_rounds` 是 Agent 逻辑轮数，`model_request_attempts` 是模型 SDK 请求尝试数，
+`request_attempts` 还包括 Embedding 和 Rerank 请求尝试数。`retry_attempts` 只记录
+实际启动的额外请求，`retry_events` 记录服务、尝试序号、错误类别和等待时间。
+`agent.diagnose` 的 `execution` 另列报告逻辑调用数 `report_model_calls`，并保留工具轨迹。
+失败报告仍列出 `evidence_sources` 和 `rerank_fallbacks`，实际引用见 `references`。
+
+离线异常验证可查看实时日志。真实回归沿用前两节的 `agent.run` 与 `agent.diagnose` 命令。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_execution.py -o log_cli=true --log-cli-level=INFO
+```
 
 ## Scope
 
