@@ -1,6 +1,7 @@
 """将现有 RAG 结果控制封装为只检索原始块的 LangChain 工具。"""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from typing import Annotated
 
@@ -32,9 +33,10 @@ class KnowledgeInput(BaseModel):
     source: FilterText | None = Field(default=None, description="知识根目录内的相对来源路径")
 
 
-def retrieve_knowledge(query: str, mode: Mode, filters: dict[str, str]) -> ControlledResults:
-    """沿用已有配置和只读查询路径，返回第 4.5 步控制后的文本块。"""
-    controls, provider = load_rerank_settings()
+@contextmanager
+def open_knowledge_retriever(*, rerank: bool | None = None) -> Iterator[RerankedRetriever]:
+    """按已有配置打开只读知识库，供调用方在 HTTP 客户端生命周期内复用。"""
+    controls, provider = load_rerank_settings() if rerank is None else load_rerank_settings(enabled=rerank)
     settings, storage = load_rag_settings()
     index = ChromaIndex(
         storage, EmbeddingClient(settings), settings,
@@ -48,7 +50,13 @@ def retrieve_knowledge(query: str, mode: Mode, filters: dict[str, str]) -> Contr
             reranker = SiliconFlowReranker(provider, client)
         elif provider is not None:
             reranker = CohereReranker(provider, client)
-        return RerankedRetriever(hybrid, controls, reranker).search(query, mode=mode, metadata_filter=filters)
+        yield RerankedRetriever(hybrid, controls, reranker)
+
+
+def retrieve_knowledge(query: str, mode: Mode, filters: dict[str, str]) -> ControlledResults:
+    """沿用只读查询路径，返回第 4.5 步控制后的文本块。"""
+    with open_knowledge_retriever() as retriever:
+        return retriever.search(query, mode=mode, metadata_filter=filters)
 
 
 def create_knowledge_tool(

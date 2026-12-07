@@ -86,6 +86,9 @@ class Execution:
         self, settings: ExecutionSettings, *, clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep, random_value: Callable[[], float] = random.random,
         wall_time: Callable[[], float] = time.time,
+        retry_llm: bool = True,
+        on_retry: Callable[[RetryEvent], None] | None = None,
+        admit_request: Callable[[], None] | None = None,
     ) -> None:
         """接受可注入的时钟、等待和随机源，构造时开始计时。"""
         self.settings = settings
@@ -93,6 +96,9 @@ class Execution:
         self.started = clock()
         self.deadline = self.started + settings.task_timeout
         self.tool_deadline: float | None = None
+        self.retry_llm = retry_llm
+        self.on_retry = on_retry
+        self.admit_request = admit_request
         self.request_attempts = 0
         self.model_request_attempts = 0
         self.report_model_calls = 0
@@ -140,7 +146,7 @@ def current_execution() -> Execution | None:
     return _CURRENT.get()
 
 
-def _retry_after_seconds(value: str | None, wall_time: Callable[[], float]) -> float:
+def retry_after_seconds(value: str | None, wall_time: Callable[[], float] = time.time) -> float:
     """解析 Retry-After 秒数或 HTTP 日期，非法头值按无提示处理。"""
     if value is None:
         return 0
@@ -161,24 +167,29 @@ def request_with_retry(service: str, timeout: float, request: Callable[[float | 
     if execution is None:
         return request(None)
     policy = execution.settings
+    max_retries = 0 if service == "llm" and not execution.retry_llm else policy.max_retries
     event = None
-    for attempt in range(1, policy.max_retries + 2):
+    for attempt in range(1, max_retries + 2):
         remaining = execution.remaining()
+        if execution.admit_request is not None:
+            execution.admit_request()
         execution.request_attempts += 1
         execution.model_request_attempts += service == "llm"
         if event is not None:
             execution.retries.append(event)
+            if execution.on_retry is not None:
+                execution.on_retry(event)
             logger.info("请求重试 service=%s attempt=%d kind=%s delay=%.3fs",
                         service, attempt, event.kind, event.delay)
         try:
             return request(min(timeout, remaining))
         except Exception as error:
             failure = request_failure(error)
-            if not failure.retryable or attempt > policy.max_retries:
+            if not failure.retryable or attempt > max_retries:
                 raise
             base = policy.retry_base_delay * 2 ** (attempt - 1)
             delay = min(policy.retry_max_delay, base * (1 + policy.retry_jitter * execution.random_value()))
-            delay = max(delay, _retry_after_seconds(failure.retry_after, execution.wall_time))
+            delay = max(delay, retry_after_seconds(failure.retry_after, execution.wall_time))
             # 等不起服务端要求的间隔时交还原错误，不提前发请求。
             if delay > policy.retry_max_delay or delay >= execution.remaining():
                 raise

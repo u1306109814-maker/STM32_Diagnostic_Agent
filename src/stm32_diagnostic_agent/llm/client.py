@@ -9,6 +9,7 @@ import httpx
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
+from langsmith import tracing_context
 from openai import (
     APIError,
     APIStatusError,
@@ -19,7 +20,7 @@ from pydantic import BaseModel
 
 from stm32_diagnostic_agent.config import LLMSettings
 from stm32_diagnostic_agent.exceptions import BudgetExceeded, ErrorKind, LLMError
-from stm32_diagnostic_agent.execution import request_failure, request_with_retry
+from stm32_diagnostic_agent.execution import request_failure, request_with_retry, retry_after_seconds
 
 logger = logging.getLogger(__name__)
 StructuredMethod = Literal["json_mode", "function_calling"]
@@ -77,8 +78,9 @@ class LLMClient:
 
     def invoke_structured(
         self, messages: Sequence[BaseMessage], schema: type[_Schema], *, method: StructuredMethod = "json_mode",
+        on_response: Callable[[AIMessage], None] | None = None,
     ) -> _Schema:
-        """执行一次结构化请求并在本地校验。JSON 模式要求消息包含 JSON 格式提示。"""
+        """执行一次结构化请求并在本地校验；可在校验前记录实际回复的用量。"""
         if not messages or not all(isinstance(message, BaseMessage) for message in messages):
             raise ValueError("messages 必须是非空的 BaseMessage 序列")
         if method not in ("json_mode", "function_calling"):
@@ -99,11 +101,13 @@ class LLMClient:
                                original_type=type(error).__name__) from None
             if not isinstance(result, dict):
                 raise LLMError("结构化输出解析或字段校验失败", code="structured_invalid")
+            raw = result.get("raw")
+            if on_response is not None and isinstance(raw, AIMessage):
+                on_response(raw)
             parsing_error = result.get("parsing_error")
             if parsing_error is not None:
                 raise LLMError("结构化输出解析或字段校验失败", code="structured_invalid",
                                original_type=type(parsing_error).__name__)
-            raw = result.get("raw")
             if isinstance(raw, AIMessage) and raw.response_metadata.get("finish_reason") in ("length", "content_filter"):
                 raise LLMError("模型未完整生成结构化输出", code="structured_invalid")
             try:
@@ -123,7 +127,9 @@ class LLMClient:
     def _request(self, request: Callable[[float | None], _Response], *, structured: bool = False) -> _Response:
         """复用现有请求异常分类，避免回显底层服务响应。"""
         try:
-            return request_with_retry("llm", self._settings.timeout, request)
+            # 业务请求禁止自动采集原始消息。显式云端追踪只走受控事件投影。
+            with tracing_context(enabled=False, parent=False):
+                return request_with_retry("llm", self._settings.timeout, request)
         except BudgetExceeded:
             raise
         except LLMError as error:
@@ -150,4 +156,5 @@ class LLMClient:
             raise LLMError(
                 "LLM 请求失败，请按错误分类检查配置、请求及服务状态", code=code, kind=kind,
                 original_type=type(error).__name__, status_code=failure.status_code,
+                retryable=failure.retryable, retry_after_seconds=retry_after_seconds(failure.retry_after),
             ) from None

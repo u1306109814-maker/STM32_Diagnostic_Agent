@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from langsmith import tracing_context
 from pydantic import ValidationError
 
 from stm32_diagnostic_agent.config import load_settings
@@ -44,7 +45,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments = json.load(sys.stdin) if args.args == "-" else json.loads(args.args)
             if not isinstance(arguments, dict):
                 raise ValueError("工具参数必须为 JSON 对象")
-            output = registry.get(args.name).invoke(arguments)
+            with tracing_context(enabled=False, parent=False):
+                output = registry.get(args.name).invoke(arguments)
         else:
             if not args.question.strip():
                 raise ValueError("问题不能为空")

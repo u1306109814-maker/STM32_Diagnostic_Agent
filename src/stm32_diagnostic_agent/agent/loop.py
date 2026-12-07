@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from langchain_core.messages import AIMessage, BaseMessage
+from langsmith import tracing_context
 from pydantic import ValidationError
 
 from stm32_diagnostic_agent.config import ExecutionSettings
@@ -115,7 +116,8 @@ class AgentLoop:
         if not isinstance(args, dict):
             return self._tool_error("invalid_arguments", "工具参数必须为对象", ErrorKind.INVALID_ARGUMENTS)
         try:
-            output = tool.invoke(args)
+            with tracing_context(enabled=False, parent=False):
+                output = tool.invoke(args)
         except ValidationError as error:
             return self._tool_error(
                 "invalid_arguments", "工具参数不符合 Schema，请按工具定义修正", ErrorKind.INVALID_ARGUMENTS,

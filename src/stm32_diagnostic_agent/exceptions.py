@@ -32,6 +32,7 @@ class RequestError(RuntimeError):
     def __init__(
         self, message: str, *, code: str, kind: ErrorKind | None = None,
         original_type: str | None = None, status_code: int | None = None,
+        retryable: bool = False, retry_after_seconds: float = 0,
     ) -> None:
         """只存安全消息及诊断字段，不保存请求或响应对象。"""
         super().__init__(message)
@@ -45,6 +46,8 @@ class RequestError(RuntimeError):
         )
         self.original_type = original_type
         self.status_code = status_code
+        self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
 
 
 class LLMError(RequestError):
@@ -52,11 +55,14 @@ class LLMError(RequestError):
 
 
 class BudgetExceeded(RuntimeError):
-    """任务或当前工具截止时间已到达。"""
+    """任务时间、工具时间或 HTTP 请求额度已耗尽。"""
 
     kind = ErrorKind.BUDGET
 
     def __init__(self, code: str) -> None:
         """设置用于退出状态和错误回执的预算分类码。"""
-        super().__init__("任务时间预算已耗尽" if code == "task_timeout" else "工具执行时间预算已耗尽")
+        super().__init__({
+            "task_timeout": "任务时间预算已耗尽",
+            "request_budget": "HTTP 请求额度已耗尽",
+        }.get(code, "工具执行时间预算已耗尽"))
         self.code = code

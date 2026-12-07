@@ -4,7 +4,10 @@
 阶段一已完成模拟设备工具、独立 RAG 问答、Agent 循环、结构化诊断和执行控制。
 验收结果、核心接口与维护边界见 [阶段一验收报告](docs/阶段一验收报告.md)。
 
-## 阶段二 2.1 最小 LangGraph 工作流
+## 阶段二 最小 LangGraph 工作流
+
+第 2.12 步的架构审查、缺陷修复、验收结果及真实 API 综合命令见
+[阶段二验收报告](docs/阶段二验收报告.md)。
 
 在项目根目录使用现有虚拟环境安装阶段二依赖并运行独立入口。
 
@@ -13,11 +16,177 @@
 .\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "STM32串口接收偶尔丢包"
 ```
 
-命令输出 JSON，包括去除首尾空白后的问题、模拟上下文、演示结果和执行顺序。
+命令输出 JSON，包括去除首尾空白后的问题、模拟上下文、演示结果、执行顺序和消息。
 预期 `diagnosis_context.simulated` 为 `true`，`visited_nodes` 依次包含
 `validate_input`、`prepare_diagnosis`、`finalize`。空白问题退出码为 `2`。
-工作流独立于阶段一 Agent，可直接用本地模拟输入练习 Graph API。
+`messages` 依次输出一条 `human` 和一条 `ai`，每条包含 `type` 和 `content`。
+图使用 `operator.add` 追加节点记录，使用 `MessagesState` 的 `add_messages` 按消息 ID 合并。
+工作流独立于阶段一 Agent，可直接用本地模拟输入练习 State 与 Reducer。
+
+使用 `--real` 启动真实诊断图。该模式沿用本地 `.env` 的 LLM、Embedding、
+Chroma 和可选 Rerank 配置，需先按下文完成知识库建库。默认混合检索，可通过 `--mode` 切换，
+或以 `--rerank`、`--no-rerank` 覆盖当次重排配置。
+
+```powershell
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "根据模拟资料，STM32 启动后没有输出时记录了什么？" --real --source simulated_startup.md
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "根据模拟资料，STM32 启动后没有输出时记录了什么？" --real --mode keyword --no-rerank --source '..'
+```
+
+第 2.4 步在 `retrieve_knowledge` 后按可提交给模型的来源映射选择分支。
+第一条有可用证据时走 `validate_input → retrieve_knowledge → generate_diagnosis → finalize`。
+第二条通过关键词模式和精确来源过滤验证
+`validate_input → retrieve_knowledge → insufficient_evidence → finalize`。
+由工程正常建库的文档来源是知识根目录内的相对文件路径，`..` 不会匹配其中任何文件。
+该命令需要有效的本地配置和已有索引，执行这条分支时无需请求 Embedding、Rerank 或聊天模型。
+输出 `status`、诊断文本、已引用来源和提交给模型的来源摘要。仓库内模拟资料标为
+`simulated: true`。无可用证据时返回 `insufficient`，两个来源列表为空。
+模型也可能在有证据的分支报告 `insufficient`，实际分支可由 `visited_nodes` 识别。
+配置、检索、模型或序列化失败时输出受控错误分类，退出码为 1。
+
 结构、State 字段和验证记录见 [阶段二开发记录](docs/阶段二开发记录.md)。
+
+### 阶段二第 2.5 步 工具调用型 Agent
+
+用 `--agent` 运行 ToolNode 循环，沿用聊天模型配置和原只读工具注册表。设备工具使用本地模拟数据，
+只有模型选择知识库工具时才需要相应的知识库和检索配置。
+
+```powershell
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "请调用 read_voltage 读取模拟设备 SIM-002 的电压，明确这是模拟读数。" --agent
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "请调用 read_voltage 读取模拟设备 SIM-002 的电压。" --agent --max-tool-calls 0
+```
+
+上面的命令用真实模型决定是否调用工具。第一条若选中工具，`visited_nodes` 将显示
+`call_model → tools → call_model`，正常完成后为 `completed`。第二条在模型发出工具请求时
+返回 `budget_exhausted`，工具计数为 0，退出码为 1。默认额度为 8 次模型调用、16 条提交给
+ToolNode 的工具请求。普通问答仍可直接结束。输出包含工具状态和经工具回执校验的知识来源摘要。
+
+稳定验证工具执行与整批超限时，可运行使用 Fake 模型的离线用例：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_workflow_agent.py -k "one_tool_message_round_trip or budget_cancels_whole_batch"
+```
+
+第 2.6 步的 `--agent` 沿用 `AGENT_*` 执行配置。默认整体 120 秒、单个工具 30 秒、
+模型每轮最多 3 次尝试（含首次）。可用 `--task-timeout` 和 `--max-attempts` 覆盖本次设置。
+后者只影响模型节点，工具内的请求重试仍取 `AGENT_MAX_RETRIES`。
+输出分别统计模型逻辑调用、节点尝试、模型接口尝试和 HTTP 请求尝试，超时返回 `timed_out` 和退出码 1。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_workflow_reliability.py
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "请用 read_voltage 查询模拟设备 SIM-002 的电压，并注明数据为模拟值。" --agent --task-timeout 60 --max-attempts 3
+```
+
+第一条用模拟 HTTP 和时钟稳定验证重试、退避、时限和异常退出。第二条按真实配置执行，
+正常时返回 `completed` 以及非空结果。若模型选择工具，结果应标为模拟值。
+同步请求的传输超时会按剩余预算收紧，正在阻塞的同步操作可能在截止时间之后才返回。
+
+### 阶段二第 2.7 步 Tracing 与 Streaming
+
+`--agent` 支持本地追踪和实时进度。下面的手动命令使用现有聊天模型，工具读取仓库内的模拟设备。
+
+```powershell
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "请用 read_voltage 读取模拟设备 SIM-002 的电压，明确标注模拟数据。" --agent --stream --trace-local
+Get-ChildItem .\logs\traces\*.jsonl | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | Get-Content -Encoding UTF8
+```
+
+`--stream` 将节点、工具、重试和错误等安全事件逐行写入 stderr，stdout 仍输出一次最终 JSON。
+该 JSON 包含 `trace_id`、`elapsed_seconds`、执行计数、`token_usage` 和追踪状态。
+`--trace-local` 将任务及其各层 span 写到 Git 忽略的 `logs/traces/<trace_id>.jsonl`。
+读取到的电压是模拟值。若模型选择工具，可在追踪中看到 `tools` 和 `tool_call`。
+未配置真实接口时，运行离线专项测试可稳定复现重试、预算耗尽和超时。
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_workflow_observability.py
+```
+
+云端追踪需显式启用 `--agent --trace-langsmith`。上传使用空输入和经过白名单筛选的执行摘要。
+模拟和独立 RAG CLI 继续使用原有输出与入口。`--stream` 提供进度事件，同步模型的最终回答一次性返回。
+完整统计口径、安全边界与 [LangSmith 手动验收步骤](docs/阶段二开发记录.md#langsmith-手动验收) 见阶段二开发记录。
+
+### 阶段二第 2.8 步 Checkpointer 与会话
+
+工具型 Agent 默认使用 `--checkpointer none`。`memory` 在同一个 Python 进程内复用状态，`sqlite` 支持跨进程读写。
+启用保存器时请提供独立的演示 `--thread-id`。SQLite 默认使用 `data/checkpoints/agent.sqlite3`。
+
+~~~powershell
+# 离线验证同一内存线程续问及不同线程隔离，使用 Fake 模型。
+.\.venv\Scripts\python.exe -m pytest -q tests/test_workflow_checkpoint.py -k 'memory or across_processes'
+
+# 使用现有模型配置运行进程内两轮对话。
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "记住模拟标记 DEMO-28。" --agent --checkpointer memory --thread-id memory-demo --next-query "上一问的标记是什么？"
+
+# 使用两个独立进程向同一个 SQLite 线程发问，再查看摘要。
+$threadId = "demo-" + [guid]::NewGuid().ToString("N")
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "记住模拟标记 DEMO-28。" --agent --checkpointer sqlite --thread-id $threadId
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "上一问的标记是什么？" --agent --checkpointer sqlite --thread-id $threadId --stream
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow --agent --checkpointer sqlite --thread-id $threadId --show-state
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow --agent --checkpointer sqlite --thread-id $threadId --show-history
+~~~
+
+查询摘要使用 LangGraph 原生快照接口，无需模型密钥。指定 `--checkpoint-db` 时使用可信的本地 `.sqlite3` 文件，查询和写入使用同一路径。
+该文件可以包含原始对话、模拟工具结果和知识资料。请只使用演示数据与不含身份信息的会话 ID。持久化格式、状态字段和失败后续问规则见
+[阶段二开发记录](docs/阶段二开发记录.md#2026-12-07-第-28-步-checkpointer-与状态持久化)。
+
+### 阶段二第 2.9 步 工具人工审批
+
+审批默认关闭。开启 `--require-approval` 后，包含 `read_voltage` 的整批请求会在实际执行前暂停。
+使用 `--approval-tools` 指定其他已注册工具，可重复传入。CLI 暂停时输出 `pending_approval`、`thread_id`、
+`approval_id` 和安全批次摘要，退出码为 3。批准从同一检查点继续，拒绝为每条请求写入取消回执并返回退出码 4。
+
+~~~powershell
+# 使用 Fake 模型，离线验证批准、拒绝和 SQLite 跨进程恢复。
+.\.venv\Scripts\python.exe -m pytest -q tests/test_workflow_approval.py
+
+# 使用现有模型配置，在当前内存进程看到审批请求后，输入 approve 或 reject。
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "请调用 read_voltage 读取模拟设备 SIM-002 的电压。" --agent --checkpointer memory --thread-id approval-demo --require-approval --interactive-approval
+~~~
+
+使用 SQLite 时，在同一 Thread ID 下先发起请求，再执行 `--resume --decision approve|reject --approval-id <ID>`。
+恢复命令省略原问题，并沿用发起时的工具审批策略和执行预算。两种决定的完整命令和预期结果见
+[阶段二开发记录](docs/阶段二开发记录.md#第-29-步-人工审批)。
+
+### 阶段二第 2.10 步 Send 并行诊断
+
+通过 `--parallel` 启动独立诊断图。重复传入 `--task` 选择 `knowledge`、`voltage`、`temperature` 或 `fault_code`。
+设备检查需要显式提供 `--device-id`。默认最多同时运行 3 个 Worker，整批最多 8 项检查和 24 次 HTTP 请求尝试。
+通过 `--max-concurrency`、`--max-tasks`、`--max-requests` 和 `--task-timeout` 调整额度。
+
+~~~powershell
+# 离线验证实际并发、调用额度、结果归并和异常分支。
+New-Item -ItemType Directory -Force .\logs | Out-Null
+$parallelTestDir = Join-Path $PWD ("logs\pytest-parallel-" + [guid]::NewGuid().ToString("N"))
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --basetemp $parallelTestDir tests/test_workflow_parallel.py
+
+# 空任务离线验证。预期 insufficient / no_tasks，模型调用数为 0。
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "模拟检查" --parallel --stream --trace-local
+
+# 使用现有模型及知识库配置，手动综合验证模拟读数和知识资料。
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "结合资料排查启动无输出，并说明模拟设备读数。" --parallel --task knowledge --task voltage --task fault_code --device-id SIM-002 --max-concurrency 3 --stream --trace-local
+~~~
+
+最终 JSON 区分计划、分发、实际执行、成功、失败和信息不足，按计划编号展示任务结果。
+知识工作项通过 Chunk ID 关联引用，设备结果标为模拟。流式进度通过 stderr 输出，JSONL 保存于 `logs/traces/`。
+并行入口接受本地追踪，人工审批、跨轮会话及云端追踪使用原有入口。详细设计和预期结果见
+[阶段二开发记录](docs/阶段二开发记录.md#第-210-步-send-并行诊断)。
+
+### 阶段二第 2.11 步 子图与结构化诊断
+
+使用 `--modular --diagnosis-mode knowledge|parallel` 选择知识或并行诊断子图。两个入口均输出同一 Pydantic 报告，
+含可信执行状态、来源、检查结果、模型分析和执行计数。设备检查仍需显式提供模拟编号。
+
+~~~powershell
+# 离线验收父子图、结构化解析与共享预算。
+.\.venv\Scripts\python.exe -m pytest -q tests/test_workflow_modular.py
+
+# 真实 API 手动验收，沿用现有模型和知识库配置。
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "根据模拟资料排查 STM32 启动无输出。" --modular --diagnosis-mode knowledge --mode keyword --source simulated_startup.md --no-rerank --stream --trace-local
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "结合资料和模拟电压排查启动无输出。" --modular --diagnosis-mode parallel --task knowledge --task voltage --device-id SIM-002 --max-concurrency 2 --stream --trace-local
+~~~
+
+默认使用 `--structured-method json_mode`。模型支持工具调用时可显式选择 `function_calling`。只支持普通文本 API 的模型可试用
+`prompt_json`，仍按同一 Schema 严格解析。供应商拒绝所选方式或返回非法结构时会报告失败，需手动选择适用方式。
+正常诊断仅使用子图中的一次逻辑模型调用。子图输入输出、追踪及实际限制见
+[阶段二开发记录](docs/阶段二开发记录.md#第-211-步-子图与结构化诊断)。
 
 ## 从配置到故障诊断
 
