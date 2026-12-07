@@ -4,6 +4,21 @@
 阶段一已完成模拟设备工具、独立 RAG 问答、Agent 循环、结构化诊断和执行控制。
 验收结果、核心接口与维护边界见 [阶段一验收报告](docs/阶段一验收报告.md)。
 
+## 阶段二 2.1 最小 LangGraph 工作流
+
+在项目根目录使用现有虚拟环境安装阶段二依赖并运行独立入口。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.workflow "STM32串口接收偶尔丢包"
+```
+
+命令输出 JSON，包括去除首尾空白后的问题、模拟上下文、演示结果和执行顺序。
+预期 `diagnosis_context.simulated` 为 `true`，`visited_nodes` 依次包含
+`validate_input`、`prepare_diagnosis`、`finalize`。空白问题退出码为 `2`。
+工作流独立于阶段一 Agent，可直接用本地模拟输入练习 Graph API。
+结构、State 字段和验证记录见 [阶段二开发记录](docs/阶段二开发记录.md)。
+
 ## 从配置到故障诊断
 
 1. 在项目根目录准备 Python 3.12 或更高版本。已有可用的 `.venv` 时可直接安装项目依赖。
@@ -52,6 +67,7 @@ STM32_Diagnostic_Agent/
 ├── README.md
 ├── docs/
 │   ├── 交接记录.md                 # 修改范围、验证结果及未完成事项
+│   ├── 阶段二开发记录.md           # 最小 LangGraph 工作流与验证记录
 │   └── 阶段一验收报告.md           # 架构、覆盖矩阵与维护边界
 ├── data/
 │   ├── knowledge/                 # 知识原始资料；附带少量标记为模拟的资料
@@ -99,6 +115,7 @@ STM32_Diagnostic_Agent/
 │   │   ├── manager.py            # 内存历史、完整消息与工具 ID 关联
 │   │   └── chat.py               # 固定两轮对话的手动验证入口
 │   ├── agent/                    # 执行循环、报告生成与 CLI
+│   ├── workflow/                 # 独立的最小 LangGraph 工作流
 │   └── schemas/                  # Pydantic 诊断事实、分析和最终报告
 └── tests/
     ├── conftest.py                # 清理配置变量，阻断真实网络
@@ -165,6 +182,7 @@ C:\Users\hyh\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\pyt
 | python-dotenv | `>=1,<2` | 解析本地 .env，不修改进程环境，不执行变量插值 |
 | langchain-openai | `>=1,<2` | ChatOpenAI 模型客户端 |
 | langchain-core | `>=1,<2` | BaseMessage、SystemMessage、HumanMessage、AIMessage、ToolMessage |
+| langgraph | `>=1.2.25,<1.3` | 阶段二 Graph API 的 State、节点和固定边 |
 | openai | `>=2,<3` | ChatOpenAI 底层 SDK，项目直接引用其异常类型 |
 | httpx | `>=0.28,<1` | 底层 HTTP 异常分类及 MockTransport 离线协议测试 |
 | langchain-text-splitters | `>=1,<2` | 递归字符切分及 C 语言分隔符 |
@@ -176,8 +194,7 @@ C:\Users\hyh\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\pyt
 | setuptools（构建） | `>=68` | 构建并以 editable 模式安装 `src` 包 |
 
 此处是兼容版本范围，不是精确锁定文件；不同时间重建可能解析出不同版本。
-只安装 LangChain 的模型集成及核心包，不安装完整 langchain 包，不引入
-LangGraph、MCP、FastAPI 或 Docker。向量存储只使用本地 Chroma，不启动服务器。
+项目使用 LangChain 的模型集成及核心包，阶段二单独引入 LangGraph。向量存储使用本地 Chroma。
 模型密钥由用户自行配置，文档处理无需密钥。`langchain-community` 已停止维护，
 本步未将其保留为依赖；使用核心 BaseLoader 接口及成熟 pypdf 完成轻量加载。
 
