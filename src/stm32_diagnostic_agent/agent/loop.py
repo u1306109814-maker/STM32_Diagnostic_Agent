@@ -7,6 +7,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Literal
 
 from langchain_core.messages import AIMessage, BaseMessage
@@ -84,6 +85,11 @@ def _safe_arguments(args: object) -> dict[str, str]:
     if len(args) > len(safe):
         safe["other_fields"] = "<已隐藏>"
     return safe
+
+
+def safe_call_reference(call_id: str) -> str:
+    """为日志和终端摘要生成关联标识，模型消息继续使用原始 ID。"""
+    return sha256(call_id.encode("utf-8", errors="replace")).hexdigest()[:24]
 
 
 class AgentLoop:
@@ -264,7 +270,7 @@ class AgentLoop:
                 trace_name = name if self.registry.contains(name) else "<未注册>"
                 trace.append(ToolTrace(round_number, trace_name, call_id, arguments, status, code, kind))
                 logger.info("工具结果 round=%d name=%s id=%s args=%s status=%s code=%s",
-                            round_number, trace_name, call_id, arguments, status, code)
+                            round_number, trace_name, safe_call_reference(call_id), arguments, status, code)
             unresolved.update(batch_errors)
             if terminal is not None:
                 status, code, message, kind = terminal

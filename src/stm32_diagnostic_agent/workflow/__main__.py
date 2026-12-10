@@ -11,7 +11,7 @@ from langgraph.errors import GraphRecursionError
 from langsmith import tracing_context
 
 from stm32_diagnostic_agent.config import load_execution_settings, load_settings
-from stm32_diagnostic_agent.exceptions import ConfigurationError, LLMError
+from stm32_diagnostic_agent.exceptions import BudgetExceeded, ConfigurationError, LLMError, RequestError
 from stm32_diagnostic_agent.llm import LLMClient
 from stm32_diagnostic_agent.rag.context import SourceReference
 from stm32_diagnostic_agent.rag.embeddings import EmbeddingError
@@ -180,6 +180,14 @@ def _agent_run(args: argparse.Namespace) -> dict:
             settings = settings.model_copy(update={"task_timeout": args.task_timeout})
         if args.require_approval or args.resume:
             options["approval_tools"] = frozenset(args.approval_tools or ["read_voltage"])
+        if args.mcp:
+            from stm32_diagnostic_agent.mcp_client import HTTPConfig, StdioConfig
+
+            try:
+                options["mcp_config"] = (StdioConfig() if args.mcp == "stdio"
+                                         else HTTPConfig(args.mcp_url or "http://127.0.0.1:8000/mcp"))
+            except ValueError as error:
+                raise ConfigurationError("MCP HTTP 地址配置无效。") from error
         workflow = build_agent_workflow(
             None if args.resume and args.decision == "reject" else LLMClient(load_settings()), create_tool_registry(),
             max_rounds=8 if args.max_rounds is None else args.max_rounds,
@@ -257,6 +265,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--decision", choices=("approve", "reject"))
     parser.add_argument("--approval-id", help="当前待处理审批请求的 ID")
     parser.add_argument("--interactive-approval", action="store_true", help="在内存模式的同一进程内输入审批决定")
+    parser.add_argument("--mcp", choices=("stdio", "streamable-http"), help="为 Agent 启用本机 MCP 工具")
+    parser.add_argument("--mcp-url", help="本机 Streamable HTTP 的 MCP 端点")
     args = parser.parse_args(argv)
     if args.modular != (args.diagnosis_mode is not None):
         parser.error("--modular 与 --diagnosis-mode 必须一起使用。")
@@ -273,6 +283,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if parallel_mode and args.device_id is not None and all(task == "knowledge" for task in args.task):
         parser.error("--device-id 须配合并行设备检查。")
     reading = args.show_state or args.show_history
+    if args.mcp and (not args.agent or reading):
+        parser.error("--mcp 只用于执行或恢复 --agent 任务。")
+    if args.mcp_url is not None and args.mcp != "streamable-http":
+        parser.error("--mcp-url 需要 --mcp streamable-http。")
     if not (reading or args.resume) and (args.query is None or not args.query.strip()):
         parser.error("请输入非空的问题文本。")
     approval_options = (args.require_approval or args.approval_tools or args.resume or args.decision
@@ -351,6 +365,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _error("configuration")
         except LLMError as error:
             return _error(f"llm:{error.code}")
+        except RequestError as error:
+            return _error(error.code)
+        except BudgetExceeded as error:
+            print(json.dumps({"status": "timed_out", "exit_reason": error.code}, ensure_ascii=False))
+            return 1
         except GraphRecursionError:
             return _error("graph_recursion_limit")
     elif args.real:

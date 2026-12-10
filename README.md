@@ -4,6 +4,166 @@
 阶段一已完成模拟设备工具、独立 RAG 问答、Agent 循环、结构化诊断和执行控制。
 验收结果、核心接口与维护边界见 [阶段一验收报告](docs/阶段一验收报告.md)。
 
+## 阶段三 MCP Server
+
+阶段三将同一套 MCP Server、Client 和工具适配器接入原生 Python Agent 与 LangGraph Agent。两种 Agent 默认使用本地工具，显式启用 MCP 时才发现并绑定获准的远端工具。项目架构、职责和归档清单见[阶段三综合验收与成果总结](docs/阶段三开发记录.md#第-38-步-综合验收与成果总结)。
+
+在项目根目录使用现有虚拟环境。首次安装开发及 MCP 依赖时运行第一行。MCP 独立入口使用官方 Python SDK 2.3.0。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,mcp]"
+New-Item -ItemType Directory -Force -Path logs | Out-Null
+$tempDir = Join-Path $PWD ('logs/mcp-test-' + [guid]::NewGuid())
+.\.venv\Scripts\python.exe -m pytest -q tests/test_mcp_server.py -p no:cacheprovider --basetemp $tempDir
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.mcp_server
+```
+
+最后一条命令启动 stdio Server 并等待协议请求。可用 `Ctrl+C` 结束。
+stdout 专供 MCP 协议消息，普通日志走 stderr。专项测试包含进程内调用和实际 stdio 子进程。
+
+四个工具都接收 `{"device_id":"SIM-002"}` 形式的参数，并通过现有加载器读取
+`data/mock/devices.json`。成功结果均带 `device_id` 和 `simulated: true`。
+
+| 工具 | 示例结果字段 |
+| --- | --- |
+| `get_device_status` | `status: "fault"` |
+| `read_voltage` | `voltage_v: 2.8`，`unit: "V"` |
+| `read_temperature` | `temperature_c: 87.6`，`unit: "°C"` |
+| `get_fault_code` | `fault_code: "MOCK_OVERTEMP"` |
+
+不存在的编号、非法参数与无效快照会返回 MCP 工具错误。
+
+第 3.3 步增加了可读取的数据和可获取的任务模板。
+
+| 类型 | URI 或名称 | 内容或参数 |
+| --- | --- | --- |
+| 静态 Resource | `stm32://manual/diagnosis` | 项目已有的 STM32 启动排查模拟资料，Markdown |
+| Resource Template | `stm32://devices/{device_id}/snapshot` | 对应设备的 JSON 记录，包含 `simulated: true` |
+| Prompt | `diagnose_device` | `device_id`、`symptom`，故障现象最多 500 字符 |
+| Prompt | `analyze_serial_log` | `log_text`，日志最多 12,000 字符 |
+
+两个 Prompt 都返回任务说明和输入数据两条消息。资源读取仅使用服务端登记的本地模拟数据和资料。
+本入口无需 API Key。协议调用示例、参数校验和错误行为见[阶段三开发记录](docs/阶段三开发记录.md)。
+
+### 应用侧 MCP Client
+
+在项目根目录运行。stdio 模式由客户端用当前解释器启动并回收 Server 子进程。
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m stm32_diagnostic_agent.mcp_client --transport stdio
+```
+
+Streamable HTTP 模式使用两个 PowerShell 窗口。先运行第一条命令，等服务报告就绪后，在第二个窗口运行第二条。验证完可在第一个窗口按 `Ctrl+C` 关闭服务。
+
+```powershell
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.mcp_server --transport streamable-http --port 8000
+.\.venv\Scripts\python.exe -X utf8 -m stm32_diagnostic_agent.mcp_client --transport streamable-http --url http://127.0.0.1:8000/mcp
+```
+
+两种方式均输出协议版本、能力、动态工具及 Schema、`SIM-002` 模拟电压（2.8 V）、快照及诊断提示词。
+HTTP 仅使用本机 `127.0.0.1`。客户端支持 `--connect-timeout` 和 `--call-timeout`，单位为秒，默认分别为 15 和 10。
+客户端及 Server 联合离线验证可用以下命令。
+
+```powershell
+New-Item -ItemType Directory -Force -Path logs | Out-Null
+$tempDir = Join-Path $PWD ('logs/mcp-test-' + [guid]::NewGuid())
+.\.venv\Scripts\python.exe -m pytest -q tests/test_mcp_client.py tests/test_mcp_server.py -p no:cacheprovider --basetemp $tempDir
+```
+
+### 原生 Python Agent 接入 MCP
+
+加 `--mcp stdio` 后，单次任务发现并注册获准的四个模拟设备工具，例如 `mcp_device__read_voltage`。本地工具仍可使用。模型内部回执沿用原始 `tool_call_id`，终端用相同的摘要关联 `trace[].call_id` 与 `tool_results[].call_id`。MCP 成功结果附带来源。
+
+以下命令使用项目现有 LLM 配置。在项目根目录运行，要求模型支持 Tool Calling，命令会发送真实模型请求。
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m stm32_diagnostic_agent.agent.run --mcp stdio "请通过 MCP 查询模拟设备 SIM-002 的供电电压。"
+.\.venv\Scripts\python.exe -X utf8 -m stm32_diagnostic_agent.agent.run --mcp stdio "请全部使用 MCP 工具综合检查 SIM-002 的状态、电压、温度和故障码，并区分实际模拟读数和可能原因。"
+.\.venv\Scripts\python.exe -X utf8 -m stm32_diagnostic_agent.agent.run --mcp stdio "请通过 MCP 查询模拟设备 SIM-999 的供电电压。"
+.\.venv\Scripts\python.exe -X utf8 -m stm32_diagnostic_agent.agent.run "请调用本地 read_voltage 读取模拟设备 SIM-002 的供电电压。"
+```
+
+核对 `trace` 和 `tool_results`。前两条应分别出现一个和四个 `mcp_device__` 工具的成功记录。第三条的失败回执为 `mcp_tool_error`，没有设备读数。该失败未恢复时，原 Agent 返回 `failed / unresolved_tools`，退出码为 1。第四条应出现本地 `read_voltage` 成功记录，且无 MCP 来源。
+
+若使用 HTTP，按上一节启动本机 Server，再运行：
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m stm32_diagnostic_agent.agent.run --mcp streamable-http --mcp-url http://127.0.0.1:8000/mcp "请通过 MCP 查询模拟设备 SIM-002 的供电电压。"
+```
+
+适配器与 Agent 本地离线验收命令：
+
+```powershell
+New-Item -ItemType Directory -Force -Path logs | Out-Null
+$tempDir = Join-Path $PWD ('logs/mcp-agent-' + [guid]::NewGuid())
+.\.venv\Scripts\python.exe -m pytest -q tests/test_mcp_adapter.py tests/test_mcp_agent.py -p no:cacheprovider --basetemp $tempDir
+```
+
+第 3.5 步真实 LLM 联调已由用户人工验收。离线测试使用 Mock LLM，并真实连接本机 MCP Server。设计与测试记录见[阶段三开发记录](docs/阶段三开发记录.md)。
+
+### LangGraph Agent 接入 MCP
+
+在项目根目录使用现有 LLM 配置执行下列命令。仅指定 `--agent` 时继续使用本地工具。显式指定 `--mcp` 时发现并绑定获准的 MCP 工具。
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m stm32_diagnostic_agent.workflow --agent --mcp stdio "请通过 MCP 查询模拟设备 SIM-002 的供电电压。"
+.\.venv\Scripts\python.exe -X utf8 -m stm32_diagnostic_agent.workflow --agent --mcp stdio "请通过 MCP 综合检查 SIM-002 的状态、电压、温度和故障码，并区分模拟观测和可能原因。"
+.\.venv\Scripts\python.exe -X utf8 -m stm32_diagnostic_agent.workflow --agent --mcp stdio "请通过 MCP 查询模拟设备 SIM-999 的供电电压。"
+.\.venv\Scripts\python.exe -X utf8 -m stm32_diagnostic_agent.workflow --agent "请调用本地 read_voltage 读取模拟设备 SIM-002 的供电电压。"
+```
+
+核对输出的 `tools`。第一条应看到 `mcp_device__read_voltage` 和 `status: ok`。第二条核对四个 `mcp_device__` 工具的轨迹。第三条应出现 `mcp_tool_error`，且没有取得读数。最终可能为 `insufficient`，此状态可返回退出码 0，以 JSON 状态和工具记录为准。第四条应出现本地 `read_voltage`。模型只给出答案却没有对应工具轨迹时，该次联调尚未验证 MCP 取证。需要直接核对 LangGraph 的关联 ID 和回执读数时，使用[只输出摘要的真实 API 检查脚本](docs/阶段三开发记录.md#langgraph-原始调用关联核验)。
+
+如需使用 HTTP，先在另一个 PowerShell 窗口启动服务，再将上述命令中的 `--mcp stdio` 替换为 `--mcp streamable-http --mcp-url http://127.0.0.1:8000/mcp`。
+
+```powershell
+.\.venv\Scripts\python.exe -m stm32_diagnostic_agent.mcp_server --transport streamable-http --port 8000
+```
+
+使用 SQLite 人工审批时，复用原有 `--require-approval` 和 `--resume`。例如以 `--checkpointer sqlite --thread-id mcp-review --require-approval --approval-tools mcp_device__read_voltage` 暂停电压工具请求。恢复命令保留相同的 `--mcp`、传输参数、保存器、线程、审批工具和预算配置，加上 `--resume --approval-id <实际ID> --decision approve` 并省略原问题。批准后重新发现并验证工具，拒绝时直接关闭待审批批次。
+
+第 3.6 步真实 LLM API 已由用户验收。离线专项使用 Mock LLM 和真实本机 MCP 服务，具体设计见[阶段三开发记录](docs/阶段三开发记录.md#第-36-步-mcp-接入-langgraph-agent)。
+
+```powershell
+New-Item -ItemType Directory -Force -Path logs | Out-Null
+$tempDir = Join-Path $PWD ('logs/workflow-mcp-' + [guid]::NewGuid())
+.\.venv\Scripts\python.exe -m pytest -q tests/test_workflow_mcp.py -p no:cacheprovider --basetemp $tempDir
+```
+
+### MCP 安全与故障注入
+
+Agent 仍只允许预先确认的四个只读工具，`device_id` 在发送前按本项目格式校验。MCP 结构化读数只保留项目约定字段和来源，工具结果在进入模型前有 **16 KiB** 限额。协议不一致、断连和超时均不会自动重发工具。客户端停止等待后，对端仍可能继续执行原请求。
+
+专项使用 Mock LLM、本机测试 Server 和虚假密钥。它不调用真实模型或设备。
+
+```powershell
+New-Item -ItemType Directory -Force -Path logs | Out-Null
+$tempDir = Join-Path $PWD ('logs/mcp-security-' + [guid]::NewGuid())
+.\.venv\Scripts\python.exe -m pytest -q tests/test_mcp_security.py -p no:cacheprovider --basetemp $tempDir
+```
+
+安全检查、受控日志和剩余边界见[阶段三开发记录](docs/阶段三开发记录.md#第-37-步-mcp-安全与执行预算加固)。
+
+### 阶段三最终验收
+
+在项目根目录串行运行 MCP 联合专项和全量离线回归。每次分配独立的 pytest 临时目录，避免与已有缓存和检查点争用。
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+New-Item -ItemType Directory -Force -Path logs | Out-Null
+$tempDir = Join-Path $PWD ('logs/mcp-acceptance-' + [guid]::NewGuid())
+& $py -m pytest -q tests/test_mcp_server.py tests/test_mcp_client.py tests/test_mcp_adapter.py tests/test_mcp_agent.py tests/test_workflow_mcp.py tests/test_mcp_security.py -p no:cacheprovider --basetemp $tempDir
+$tempDir = Join-Path $PWD ('logs/full-acceptance-' + [guid]::NewGuid())
+& $py -m pytest -q -p no:cacheprovider --basetemp $tempDir
+& $py -m pip check
+& $py -m compileall -q src tests
+git diff --check
+```
+
+真实 API 复验使用上面两个 Agent 小节的命令。综合结果应将 `fault`、`2.8 V`、`87.6 °C` 和 `MOCK_OVERTEMP` 标为模拟观测，可能原因与排查建议单独表述。启动和调用计入预算，核对原生的 `tool_calls` 或 LangGraph 的 `tool_call_count` 与停止状态。stdio 请求完成后由客户端回收子进程。HTTP 请求结束后客户端关闭连接，手动启动的 Server 由启动窗口按 `Ctrl+C` 停止。
+
+阶段三 MCP 工程实践已全部通过人工验收。原生 Python Agent、LangGraph Agent 的真实 API 验证以及 stdio 与 Streamable HTTP 综合验证均通过。最终结果为全量离线 642 项、MCP 专项 92 项。阶段四 Agent Skills 以 `v0.3.0` 为工程基线。验收范围和限制见[阶段三综合验收记录](docs/阶段三开发记录.md#第-38-步-综合验收与成果总结)。
+
 ## 阶段二 最小 LangGraph 工作流
 
 第 2.12 步的架构审查、缺陷修复、验收结果及真实 API 综合命令见
@@ -320,8 +480,8 @@ C:\Users\hyh\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\pyt
 因此当前直接使用虚拟环境解释器，不需要修改全局 PATH 或 PowerShell 执行策略：
 
 ```powershell
-# 在项目根目录安装工程及开发依赖
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+# 在项目根目录安装工程及全量测试所需依赖
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,mcp]"
 
 # 仅输出初始化状态，不访问网络或设备
 .\.venv\Scripts\python.exe -m stm32_diagnostic_agent
@@ -336,7 +496,7 @@ C:\Users\hyh\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\pyt
 
 ```powershell
 & '本地Python解释器的完整路径' -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,mcp]"
 ```
 
 实际安装及检查结果见 [交接记录](docs/交接记录.md)。
@@ -435,7 +595,7 @@ ChatOpenAI 保留。具体供应商是否兼容仍需真实测试确认，不能
 
 ## Testing
 
-默认测试完全离线，不依赖本地 `.env` 或真实 API Key：
+按 Environment 安装 `.[dev,mcp]` 后运行全量离线测试，无需本地 `.env` 或真实 API Key：
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q

@@ -3,8 +3,9 @@
 import json
 import time
 from collections.abc import Callable
+from dataclasses import asdict
 from functools import partial
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -36,6 +37,9 @@ from stm32_diagnostic_agent.workflow.reliability import (
 )
 from stm32_diagnostic_agent.workflow.state import AgentInput, AgentWorkflowState
 
+if TYPE_CHECKING:
+    from stm32_diagnostic_agent.mcp_client import HTTPConfig, StdioConfig
+
 _SYSTEM_MESSAGE = (
     DEFAULT_SYSTEM_MESSAGE + "如缺少诊断依据，请以“参考资料不足”开头。"
     "先使用工具取得任务所需的数据。引用工具证据时使用其原始信息，文件来源由程序从工具回执整理。"
@@ -43,7 +47,14 @@ _SYSTEM_MESSAGE = (
 )
 _TRANSIENT = {ErrorKind.NETWORK, ErrorKind.TIMEOUT, ErrorKind.RATE_LIMIT, ErrorKind.SERVER}
 _UNAVAILABLE = ("not_found", "empty", "filtered")
-_TOOL_ERRORS = {"unknown_tool", "invalid_arguments", "task_timeout", "tool_timeout", "tool_failed", "storage", *ErrorKind}
+_MCP_ERRORS = {
+    "mcp_connection", "mcp_protocol", "mcp_tool_error", "mcp_invalid_result",
+    "mcp_unsupported_content", "mcp_result_too_large",
+}
+_TOOL_ERRORS = {
+    "unknown_tool", "invalid_arguments", "task_timeout", "tool_timeout", "tool_failed", "storage",
+    *ErrorKind, *_MCP_ERRORS,
+}
 
 
 def _initialize(state: AgentWorkflowState, runtime: Runtime[AgentRun]) -> dict[str, object]:
@@ -59,6 +70,7 @@ def _initialize(state: AgentWorkflowState, runtime: Runtime[AgentRun]) -> dict[s
         "error_kind": None, "error_type": None, "error_code": None, "http_status": None,
         "task_id": runtime.context.task_id, "approval_id": None, "approval_status": None,
         "approval_policy": None, "approval_batch": None, "approval_budget": None, "approval_trace_id": None,
+        **({"approval_mcp_manifest": None} if "approval_mcp_manifest" in state else {}),
     }
 
 
@@ -128,7 +140,7 @@ def _call_model(
     with observer.span("model", "llm_invoke", model_call=run.model_call_count, attempt=attempt):
         try:
             with execution_scope(run.execution):
-                response = llm.invoke(state["messages"], tools=tools)
+                response = llm.invoke(state["messages"], tools=[*tools, *run.mcp_tools] if run.mcp_tools else tools)
         except LLMError as error:
             run.last_retry_kind = safe_kind(error.kind)
             try_model_retry(error, run.execution, attempt, policy)
@@ -179,6 +191,8 @@ def _handle_tool_error(error: Exception) -> str:
     if isinstance(error, VectorStoreError):
         return _error_body("storage", fatal=True)
     if isinstance(error, RequestError):
+        if error.code in _MCP_ERRORS:
+            return _error_body(error.code, fatal=error.code not in {"mcp_connection", "mcp_tool_error"})
         return _error_body(error.kind.value, fatal=error.kind not in _TRANSIENT)
     return _error_body("tool_failed", fatal=True)
 
@@ -221,6 +235,10 @@ def _execute_tools(
         raise CheckpointError("approval_batch_changed")
     run = runtime.context
     run.execution.remaining()
+    if run.mcp_tools:
+        node = ToolNode([*node.tools_by_name.values(), *run.mcp_tools],
+                        handle_tool_errors=_handle_tool_error, wrap_tool_call=run_bounded_tool)
+        names = names.union(tool.name for tool in run.mcp_tools)
     output = node.invoke(state, config={**config, "max_concurrency": 1})
     update: dict[str, object] = {"visited_nodes": ["tools"], "tool_call_count": run.tool_call_count}
     replies = output["messages"] if isinstance(output, dict) else []
@@ -277,12 +295,13 @@ def _route_after_tools(
 
 
 def _budget_exhausted(
-    state: AgentWorkflowState, *, max_rounds: int, max_tool_calls: int, names: frozenset[str],
+    state: AgentWorkflowState, runtime: Runtime[AgentRun], *,
+    max_rounds: int, max_tool_calls: int, names: frozenset[str],
 ) -> dict[str, object]:
     """关闭未执行的批次并保留明确超限状态。"""
     reason = _budget_reason(state, max_rounds, max_tool_calls)
     assert reason is not None
-    messages, traces = _closed_batch(state, names, reason)
+    messages, traces = _closed_batch(state, names.union(tool.name for tool in runtime.context.mcp_tools), reason)
     return {
         "messages": messages, "tool_trace": traces, "visited_nodes": ["budget_exhausted"],
         "status": "budget_exhausted", "exit_reason": reason, "result": "执行预算不足，任务未完成。",
@@ -300,6 +319,7 @@ def _prepare_approval(
         "status": "pending_approval", "approval_status": "pending", "approval_id": request_id,
         "approval_batch": fingerprint(pending_calls(state)), "approval_policy": signature,
         "approval_budget": run.approval_budget(), "approval_trace_id": run.observer.trace_id,
+        **({"approval_mcp_manifest": run.mcp_manifest} if run.mcp_manifest is not None else {}),
         "visited_nodes": ["prepare_approval"],
     }
 
@@ -332,7 +352,8 @@ def _human_review(
 def _cancel_tools(state: AgentWorkflowState, *, names: frozenset[str]) -> dict[str, object]:
     """按每个原始调用 ID 写入取消回执，不运行工具或模型。"""
     status = state["status"]
-    messages, traces = _closed_batch(state, names, state["exit_reason"])
+    approved_names = (state.get("approval_mcp_manifest") or {}).get("names", [])
+    messages, traces = _closed_batch(state, names.union(approved_names), state["exit_reason"])
     result = {
         "rejected": "人工拒绝了工具调用，诊断已结束。",
         "timed_out": "执行时间预算不足，未执行待审批工具。",
@@ -363,6 +384,7 @@ def _handle_node_error(
         if failure.status_code is not None:
             details["http_status"] = failure.status_code
     if error.node == "tools":
+        names = names.union(tool.name for tool in runtime.context.mcp_tools)
         messages, traces = _closed_batch(state, names, code)
         details.update(messages=messages, tool_trace=traces)
     with runtime.context.observer.span("node", "error_handler", failed_node=error.node) as span:
@@ -414,6 +436,7 @@ def build_agent_workflow(
     checkpointer: BaseCheckpointSaver | None = None,
     approval_tools: frozenset[str] = frozenset(),
     wall_clock: Callable[[], float] = time.time,
+    mcp_config: "StdioConfig | HTTPConfig | None" = None,
 ) -> AgentWorkflow:
     """按阶段一默认额度绑定同一份白名单，编译同步 Agent Loop。"""
     if type(max_rounds) is not int or max_rounds < 1:
@@ -424,13 +447,30 @@ def build_agent_workflow(
         raise ValueError("模型节点总尝试次数必须为 1 至 11 的整数")
     tools = registry.list_tools()
     names = frozenset(tool.name for tool in tools)
-    if approval_tools and (checkpointer is None or not approval_tools <= names):
+    if approval_tools and (checkpointer is None or mcp_config is None and not approval_tools <= names):
         raise CheckpointError("invalid_approval_configuration")
+    open_runtime_tools = None
+    mcp_policy = {}
+    if mcp_config is not None:
+        from stm32_diagnostic_agent.agent.mcp import open_mcp_tools
+
+        options = asdict(mcp_config)
+        if options.get("cwd") is not None:
+            options["cwd"] = str(options["cwd"])
+        mcp_policy = {"mcp": options}
+
+        def open_runtime_tools(execution):
+            """用独立注册表发现本次工具，避免跨线程或审批片段共享对象。"""
+            temporary = ToolRegistry()
+            for tool in tools:
+                temporary.register(tool)
+            return open_mcp_tools(temporary, mcp_config, execution)
     settings = execution_settings or ExecutionSettings()
     policy = model_retry_policy(settings, max_attempts)
     signature = fingerprint({
         "approval_tools": sorted(approval_tools), "registered_tools": sorted(names), "settings": settings.model_dump(),
         "max_rounds": max_rounds, "max_tool_calls": max_tool_calls, "max_attempts": policy.max_attempts,
+        **mcp_policy,
     }) if approval_tools else None
     # 查询入口也要认识审批节点，才能由 LangGraph 还原原生挂起任务。
     inspection = checkpointer is not None and llm is None and not names
@@ -445,7 +485,7 @@ def build_agent_workflow(
                                          takes_config=True), error_handler=handler)
     graph.add_node("budget_exhausted", _observe_node("budget_exhausted", partial(
         _budget_exhausted, max_rounds=max_rounds, max_tool_calls=max_tool_calls, names=names,
-    ), takes_runtime=False))
+    )))
     graph.add_node("finalize", _observe_node("finalize", _finalize))
     graph.add_edge(START, "validate_input")
     graph.add_edge("validate_input", "call_model")
@@ -472,5 +512,5 @@ def build_agent_workflow(
     return AgentWorkflow(
         graph.compile(checkpointer=checkpointer).with_config(recursion_limit=4 * max_rounds + 4 if signature
                                                             else 2 * max_rounds + 4),
-        settings, clock, wall_clock, signature,
+        settings, clock, wall_clock, signature, open_runtime_tools, approval_tools - names,
     )

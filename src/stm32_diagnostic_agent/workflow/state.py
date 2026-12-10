@@ -72,5 +72,6 @@ class AgentWorkflowState(MessagesState):
     approval_status: NotRequired[Literal["pending", "approved", "rejected"] | None]
     approval_batch: NotRequired[str | None]
     approval_policy: NotRequired[str | None]
+    approval_mcp_manifest: NotRequired[dict | None]
     approval_budget: NotRequired[dict | None]
     approval_trace_id: NotRequired[str | None]

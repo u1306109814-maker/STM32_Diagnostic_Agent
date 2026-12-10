@@ -2,6 +2,7 @@
 
 import time
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -9,6 +10,7 @@ from uuid import uuid4
 
 from langchain_core.messages import ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
 from langgraph.errors import GraphRecursionError
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt.tool_node import ToolCallRequest
@@ -18,7 +20,9 @@ from langsmith import tracing_context
 from stm32_diagnostic_agent.config import ExecutionSettings
 from stm32_diagnostic_agent.exceptions import BudgetExceeded, LLMError
 from stm32_diagnostic_agent.execution import Execution, execution_scope
-from stm32_diagnostic_agent.workflow.approval import ApprovalBudget, Decision, approval_request, verify_decision, verify_pending
+from stm32_diagnostic_agent.workflow.approval import (
+    ApprovalBudget, Decision, approval_request, fingerprint, verify_decision, verify_pending,
+)
 from stm32_diagnostic_agent.workflow.checkpoint import CheckpointError, require_closed_thread, thread_config
 from stm32_diagnostic_agent.workflow.observability import (
     NODE_NAMES, TokenUsage, TraceRecorder, safe_outcome, upload_langsmith,
@@ -57,6 +61,18 @@ class AgentRun:
     task_id: str | None = None
     approval_wait_seconds: float = 0
     prior_retries: int = 0
+    mcp_tools: list[BaseTool] = field(default_factory=list)
+    mcp_manifest: dict | None = None
+
+    def bind_mcp_tools(self, tools: list[BaseTool]) -> None:
+        """保留运行时工具，审批只持久化名称与模型及结果契约的摘要。"""
+        self.mcp_tools = tools
+        self.mcp_manifest = {
+            "names": sorted(tool.name for tool in tools),
+            "digest": fingerprint({
+                tool.name: [tool.description, tool.args_schema, tool.metadata] for tool in tools
+            }),
+        }
 
     def metrics(self) -> dict[str, int | float]:
         """将已统计的真实尝试投影为可序列化字段。"""
@@ -151,6 +167,8 @@ class AgentWorkflow:
     clock: Callable[[], float] = time.monotonic
     wall_clock: Callable[[], float] = time.time
     approval_signature: str | None = None
+    mcp_scope: Callable[[Execution], AbstractContextManager[list[BaseTool]]] | None = None
+    mcp_approval_tools: frozenset[str] = frozenset()
 
     @property
     def config(self) -> RunnableConfig:
@@ -208,13 +226,14 @@ class AgentWorkflow:
         verify_decision(snapshot.values["approval_id"], payload)
         return self._run(Command(resume={snapshot.interrupts[0].id: payload}), config,
                          task_id=snapshot.values["task_id"], previous=snapshot.values, budget=budget,
+                         use_mcp=decision == "approve",
                          progress=progress, trace_local=trace_local, trace_langsmith=trace_langsmith,
                          trace_directory=trace_directory)
 
     def _run(
         self, task: AgentInput | Command, config: RunnableConfig | None, *, task_id: str | None,
         progress: Callable[[dict], None] | None, trace_local: bool, trace_langsmith: bool, trace_directory: Path,
-        previous: AgentWorkflowState | None = None, budget: ApprovalBudget | None = None,
+        previous: AgentWorkflowState | None = None, budget: ApprovalBudget | None = None, use_mcp: bool = True,
     ) -> AgentWorkflowState:
         """运行一个任务片段，为中断和恢复各自创建独立的追踪对象。"""
         metadata = {}
@@ -237,7 +256,21 @@ class AgentWorkflow:
         if budget is not None:
             run.restore(budget, previous)
         # 自动追踪会捕获原始输入及子调用。云端选项使用下方独立的安全投影。
-        with tracing_context(enabled=False, parent=False), observer.span("task", "agent", **metadata) as span:
+        with (tracing_context(enabled=False, parent=False), observer.span("task", "agent", **metadata) as span,
+              ExitStack() as resources):
+            if self.mcp_scope is not None and use_mcp:
+                try:
+                    run.bind_mcp_tools(resources.enter_context(self.mcp_scope(run.execution)))
+                except BudgetExceeded:
+                    if previous is None:
+                        raise
+                    # 恢复期间耗尽预算，由既有审批节点取消待处理批次。
+                    run.execution.deadline = min(run.execution.deadline, run.execution.clock())
+                else:
+                    if previous is not None and previous.get("approval_mcp_manifest") != run.mcp_manifest:
+                        raise CheckpointError("approval_configuration_changed")
+                    if not self.mcp_approval_tools <= {tool.name for tool in run.mcp_tools}:
+                        raise CheckpointError("invalid_approval_configuration")
             if previous is not None:
                 observer.emit(span, "workflow_resumed", notify=False)
                 if progress:
@@ -271,6 +304,7 @@ class AgentWorkflow:
         return {
             **{key: value for key, value in result.items() if key not in {
                 "__interrupt__", "approval_budget", "approval_batch", "approval_policy", "approval_trace_id",
+                "approval_mcp_manifest",
             }}, **run.metrics(), "token_usage": usage,
             **({"task_id": task_id, "approval_wait_seconds": run.approval_wait_seconds} if task_id else {}),
             "trace_id": observer.trace_id, "trace_local_status": observer.local_status,

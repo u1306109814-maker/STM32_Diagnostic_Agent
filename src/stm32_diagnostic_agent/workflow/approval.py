@@ -49,11 +49,12 @@ def pending_calls(state: dict) -> list[ToolCall]:
 def approval_request(state: dict) -> dict:
     """生成安全的审批请求，参数只显示数量，工具调用 ID 使用审批内摘要。"""
     request_id = state["approval_id"]
+    safe_tools = _SAFE_TOOLS.union((state.get("approval_mcp_manifest") or {}).get("names", ()))
     return {
         "approval_id": request_id,
         "task_id": state["task_id"],
         "tools": [{
-            "name": call["name"] if call["name"] in _SAFE_TOOLS else "other",
+            "name": call["name"] if call["name"] in safe_tools else "other",
             "tool_call_id": fingerprint([request_id, call["id"]])[:24],
             "arguments": {"parameter_count": len(call["args"])},
         } for call in pending_calls(state)],
