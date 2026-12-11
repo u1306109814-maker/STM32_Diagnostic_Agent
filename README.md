@@ -4,6 +4,24 @@
 阶段一已完成模拟设备工具、独立 RAG 问答、Agent 循环、结构化诊断和执行控制。
 验收结果、核心接口与维护边界见 [阶段一验收报告](docs/阶段一验收报告.md)。
 
+## 阶段四 LangGraph Agent Skills
+
+使用 `--agent --skills` 启用项目级技能。默认扫描 `.agents/skills/`，可用 `--skills-root` 指定可信本地目录。模型先看到名称和描述，需要技能时才调用 `activate_skill`。参考资料由后续批次的 `read_skill_resource` 按需读取。同批次首次激活与读取时，读取会被拒绝，模型可在下一批次重试。
+
+阶段四四项最终真实 API 回归均已由用户验证通过，归档版本为 `v0.4.0`。阶段四全量离线测试为 712 项，其中新增 70 项。可在项目根目录使用已有 LLM 配置复核以下场景，结果中的 `skills_status`、`skills_count` 和 `tools` 分别显示技能可用状态、目录条数和调用轨迹。详细记录见[阶段四 Agent Skills 设计与验收](docs/阶段四AgentSkills设计与验收.md)。
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py -X utf8 -m stm32_diagnostic_agent.workflow --agent --skills "STM32 使用 DMA 加 IDLE 中断接收串口数据时偶尔丢包，请根据适用的诊断技能分析原因，必要时查阅参考资料。"
+& $py -X utf8 -m stm32_diagnostic_agent.workflow --agent --skills --mcp stdio "请结合适用的诊断技能，通过 MCP 查询模拟设备 SIM-002 的供电电压，并给出异常排查建议。"
+& $py -X utf8 -m stm32_diagnostic_agent.workflow --agent --skills "FreeRTOS 中任务通知与消息队列有什么区别？"
+& $py -X utf8 -m stm32_diagnostic_agent.workflow --agent "STM32 使用 DMA 加 IDLE 中断接收串口数据时偶尔丢包，请给出分层排查建议。"
+```
+
+第一条核对技能选择与参考资料按需读取。第二条核对成功的 MCP 电压回执及模拟标记，`SIM-002` 的模拟电压为 2.8 V。第三条预期直接回答，无需激活不相关技能。第四条关闭 Skills，应仍能输出诊断建议，且没有 Skills 工具轨迹和技能目录状态字段。模型工具序列可能变化，应按轨迹和回答共同判断。使用人工审批时，恢复命令须保留同样的 Skills 开关与根目录。审批恢复会重新核对已激活技能身份，已修改的技能需要重新激活。
+
+单任务技能正文和参考资料的完整回执累计上限为 128 KiB，可用 `--skills-max-bytes` 修改。目录披露另有 16 KiB 上限。审批恢复命令也须使用相同的累计限额。仅使用可信根目录和本机检查点，为 SQLite 文件及备份限制访问权限并配置保留周期。安全边界和故障注入测试见[第 4.5 步交接记录](docs/交接记录.md#阶段四第-45-步-skill-安全控制与异常处理)。
+
 ## 阶段三 MCP Server
 
 阶段三将同一套 MCP Server、Client 和工具适配器接入原生 Python Agent 与 LangGraph Agent。两种 Agent 默认使用本地工具，显式启用 MCP 时才发现并绑定获准的远端工具。项目架构、职责和归档清单见[阶段三综合验收与成果总结](docs/阶段三开发记录.md#第-38-步-综合验收与成果总结)。

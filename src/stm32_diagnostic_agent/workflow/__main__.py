@@ -81,6 +81,7 @@ def _agent_output(state: AgentWorkflowState) -> dict:
             "request_attempt_count", "elapsed_seconds", "error_code", "error_kind", "error_type", "http_status",
             "retry_count", "token_usage", "trace_id", "trace_file", "trace_local_status", "trace_langsmith_status",
             "task_id", "approval_id", "approval_status", "approval_request", "approval_wait_seconds",
+            "skills_status", "skills_count",
         ) if state.get(key) is not None},
         "simulated": True,
         "tools": [
@@ -180,6 +181,12 @@ def _agent_run(args: argparse.Namespace) -> dict:
             settings = settings.model_copy(update={"task_timeout": args.task_timeout})
         if args.require_approval or args.resume:
             options["approval_tools"] = frozenset(args.approval_tools or ["read_voltage"])
+        if args.skills:
+            options["skills_enabled"] = True
+            if args.skills_root is not None:
+                options["skills_root"] = args.skills_root
+            if args.skills_max_bytes is not None:
+                options["skills_max_bytes"] = args.skills_max_bytes
         if args.mcp:
             from stm32_diagnostic_agent.mcp_client import HTTPConfig, StdioConfig
 
@@ -267,6 +274,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--interactive-approval", action="store_true", help="在内存模式的同一进程内输入审批决定")
     parser.add_argument("--mcp", choices=("stdio", "streamable-http"), help="为 Agent 启用本机 MCP 工具")
     parser.add_argument("--mcp-url", help="本机 Streamable HTTP 的 MCP 端点")
+    parser.add_argument("--skills", action="store_true", help="为 LangGraph Agent 启用本地技能")
+    parser.add_argument("--skills-root", help="可信本地技能目录，默认 .agents/skills")
+    parser.add_argument("--skills-max-bytes", type=int, help="单任务累计技能载荷上限，默认 131072 字节")
     args = parser.parse_args(argv)
     if args.modular != (args.diagnosis_mode is not None):
         parser.error("--modular 与 --diagnosis-mode 必须一起使用。")
@@ -283,6 +293,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if parallel_mode and args.device_id is not None and all(task == "knowledge" for task in args.task):
         parser.error("--device-id 须配合并行设备检查。")
     reading = args.show_state or args.show_history
+    if args.skills and (not args.agent or reading):
+        parser.error("--skills 只用于执行或恢复 --agent 任务。")
+    if args.skills_root is not None and not args.skills:
+        parser.error("--skills-root 需要 --skills。")
+    if args.skills_max_bytes is not None and (not args.skills or args.skills_max_bytes <= 0):
+        parser.error("--skills-max-bytes 需要 --skills 和正整数字节数。")
     if args.mcp and (not args.agent or reading):
         parser.error("--mcp 只用于执行或恢复 --agent 任务。")
     if args.mcp_url is not None and args.mcp != "streamable-http":

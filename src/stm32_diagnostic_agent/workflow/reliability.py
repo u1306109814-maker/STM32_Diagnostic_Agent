@@ -21,13 +21,14 @@ from stm32_diagnostic_agent.config import ExecutionSettings
 from stm32_diagnostic_agent.exceptions import BudgetExceeded, LLMError
 from stm32_diagnostic_agent.execution import Execution, execution_scope
 from stm32_diagnostic_agent.workflow.approval import (
-    ApprovalBudget, Decision, approval_request, fingerprint, verify_decision, verify_pending,
+    ApprovalBudget, Decision, approval_request, fingerprint, pending_calls, verify_decision, verify_pending,
 )
 from stm32_diagnostic_agent.workflow.checkpoint import CheckpointError, require_closed_thread, thread_config
 from stm32_diagnostic_agent.workflow.observability import (
     NODE_NAMES, TokenUsage, TraceRecorder, safe_outcome, upload_langsmith,
 )
 from stm32_diagnostic_agent.workflow.state import AgentInput, AgentWorkflowState
+from stm32_diagnostic_agent.workflow.skills import DEFAULT_SKILL_BYTES, SkillsRun
 
 
 class RetryableModelError(LLMError):
@@ -63,6 +64,7 @@ class AgentRun:
     prior_retries: int = 0
     mcp_tools: list[BaseTool] = field(default_factory=list)
     mcp_manifest: dict | None = None
+    skills: SkillsRun | None = None
 
     def bind_mcp_tools(self, tools: list[BaseTool]) -> None:
         """保留运行时工具，审批只持久化名称与模型及结果契约的摘要。"""
@@ -169,6 +171,8 @@ class AgentWorkflow:
     approval_signature: str | None = None
     mcp_scope: Callable[[Execution], AbstractContextManager[list[BaseTool]]] | None = None
     mcp_approval_tools: frozenset[str] = frozenset()
+    skills_root: Path | None = None
+    skills_max_bytes: int = DEFAULT_SKILL_BYTES
 
     @property
     def config(self) -> RunnableConfig:
@@ -258,6 +262,23 @@ class AgentWorkflow:
         # 自动追踪会捕获原始输入及子调用。云端选项使用下方独立的安全投影。
         with (tracing_context(enabled=False, parent=False), observer.span("task", "agent", **metadata) as span,
               ExitStack() as resources):
+            if self.skills_root is not None and use_mcp:
+                run.skills = SkillsRun.discover(self.skills_root, self.skills_max_bytes)
+                observer.emit(span, "skills_discovery", status=run.skills.status, skill_count=len(run.skills.catalog))
+                if previous is not None:
+                    try:
+                        loads = previous.get("skill_loads", [])
+                        run.skills.revalidate(loads, run.execution.remaining)
+                        expected = previous.get("approval_skill_targets") or {}
+                        current = run.skills.approval_targets(pending_calls(previous), loads)
+                        run.skills.changed_calls = {call_id for call_id in expected.keys() | current.keys()
+                                                    if call_id not in expected or call_id not in current
+                                                    or expected[call_id] != current[call_id]}
+                    except BudgetExceeded:
+                        # 继续由原审批节点按累计截止时间取消批次。
+                        run.execution.deadline = min(run.execution.deadline, run.execution.clock())
+                    observer.emit(span, "skills_revalidated", rejected_count=(
+                        len(run.skills.blocked) + len(run.skills.stale_resources) + len(run.skills.changed_calls)))
             if self.mcp_scope is not None and use_mcp:
                 try:
                     run.bind_mcp_tools(resources.enter_context(self.mcp_scope(run.execution)))
@@ -304,12 +325,14 @@ class AgentWorkflow:
         return {
             **{key: value for key, value in result.items() if key not in {
                 "__interrupt__", "approval_budget", "approval_batch", "approval_policy", "approval_trace_id",
-                "approval_mcp_manifest",
+                "approval_mcp_manifest", "approval_skill_targets",
             }}, **run.metrics(), "token_usage": usage,
             **({"task_id": task_id, "approval_wait_seconds": run.approval_wait_seconds} if task_id else {}),
             "trace_id": observer.trace_id, "trace_local_status": observer.local_status,
             "trace_file": str(observer.path) if observer.local_status == "enabled" else None,
             "trace_langsmith_status": delivery,
+            **({"skills_status": run.skills.status, "skills_count": len(run.skills.catalog)}
+               if run.skills is not None else {}),
         }
 
     def _stream(self, task: AgentInput | Command, config: RunnableConfig | None, run: AgentRun,

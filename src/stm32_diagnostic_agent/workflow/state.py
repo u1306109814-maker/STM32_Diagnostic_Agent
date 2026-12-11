@@ -9,6 +9,7 @@ from stm32_diagnostic_agent.agent.loop import ToolTrace
 from stm32_diagnostic_agent.rag.citations import Citations
 from stm32_diagnostic_agent.rag.context import BuiltContext, SourceReference
 from stm32_diagnostic_agent.rag.result_control import RankedChunk
+from stm32_diagnostic_agent.workflow.skills import SkillLoadRecord
 
 
 class DiagnosisContext(TypedDict):
@@ -73,5 +74,9 @@ class AgentWorkflowState(MessagesState):
     approval_batch: NotRequired[str | None]
     approval_policy: NotRequired[str | None]
     approval_mcp_manifest: NotRequired[dict | None]
+    approval_skill_targets: NotRequired[dict[str, str | None] | None]
     approval_budget: NotRequired[dict | None]
     approval_trace_id: NotRequired[str | None]
+    skill_loads: NotRequired[list[SkillLoadRecord]]
+    skills_status: NotRequired[str]
+    skills_count: NotRequired[int]

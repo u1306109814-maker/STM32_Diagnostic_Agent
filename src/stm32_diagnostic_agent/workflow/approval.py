@@ -12,7 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from stm32_diagnostic_agent.workflow.checkpoint import CheckpointError
 
 Decision = Literal["approve", "reject"]
-_SAFE_TOOLS = frozenset({"get_device_id", "read_temperature", "read_voltage", "read_fault_code", "search_knowledge"})
+_SAFE_TOOLS = frozenset({"get_device_id", "read_temperature", "read_voltage", "read_fault_code", "search_knowledge",
+                        "activate_skill", "read_skill_resource"})
 
 
 class ApprovalBudget(BaseModel):

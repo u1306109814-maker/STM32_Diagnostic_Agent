@@ -5,6 +5,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
@@ -36,6 +37,10 @@ from stm32_diagnostic_agent.workflow.reliability import (
     AgentRun, AgentWorkflow, RetryableModelError, model_retry_policy, run_bounded_tool, try_model_retry,
 )
 from stm32_diagnostic_agent.workflow.state import AgentInput, AgentWorkflowState
+from stm32_diagnostic_agent.workflow.skills import (
+    DEFAULT_SKILL_BYTES, SKILL_ERRORS, SKILL_TOOL_NAMES, SKILL_TOOLS, SkillToolError,
+    commit_skill_reply, model_skill_messages,
+)
 
 if TYPE_CHECKING:
     from stm32_diagnostic_agent.mcp_client import HTTPConfig, StdioConfig
@@ -53,7 +58,7 @@ _MCP_ERRORS = {
 }
 _TOOL_ERRORS = {
     "unknown_tool", "invalid_arguments", "task_timeout", "tool_timeout", "tool_failed", "storage",
-    *ErrorKind, *_MCP_ERRORS,
+    *ErrorKind, *_MCP_ERRORS, *SKILL_ERRORS,
 }
 
 
@@ -71,6 +76,8 @@ def _initialize(state: AgentWorkflowState, runtime: Runtime[AgentRun]) -> dict[s
         "task_id": runtime.context.task_id, "approval_id": None, "approval_status": None,
         "approval_policy": None, "approval_batch": None, "approval_budget": None, "approval_trace_id": None,
         **({"approval_mcp_manifest": None} if "approval_mcp_manifest" in state else {}),
+        **({"approval_skill_targets": None} if "approval_skill_targets" in state else {}),
+        **({"skill_loads": []} if runtime.context.skills is not None or "skill_loads" in state else {}),
     }
 
 
@@ -140,7 +147,11 @@ def _call_model(
     with observer.span("model", "llm_invoke", model_call=run.model_call_count, attempt=attempt):
         try:
             with execution_scope(run.execution):
-                response = llm.invoke(state["messages"], tools=[*tools, *run.mcp_tools] if run.mcp_tools else tools)
+                bound = tools
+                if run.skills is not None and not run.skills.catalog:
+                    bound = [tool for tool in tools if tool.name not in SKILL_TOOL_NAMES]
+                response = llm.invoke(model_skill_messages(state, run.skills),
+                                      tools=[*bound, *run.mcp_tools] if run.mcp_tools else bound)
         except LLMError as error:
             run.last_retry_kind = safe_kind(error.kind)
             try_model_retry(error, run.execution, attempt, policy)
@@ -182,6 +193,8 @@ def _handle_tool_error(error: Exception) -> str:
     """替换 ToolNode 默认异常正文，并标记会终止工作流的错误。"""
     if isinstance(error, ToolInvocationError):
         return _error_body("invalid_arguments")
+    if isinstance(error, SkillToolError):
+        return _error_body(error.code)
     if isinstance(error, BudgetExceeded):
         return _error_body(error.code, fatal=error.code == "task_timeout")
     if isinstance(error, TimeoutError):
@@ -250,6 +263,7 @@ def _execute_tools(
                 "messages": messages, "tool_trace": traces}
 
     messages, traces = [], []
+    skill_loads = list(state.get("skill_loads", []))
     fatal = None
     task_expired = False
     for reply in replies:
@@ -257,6 +271,11 @@ def _execute_tools(
         if name not in names:
             # ToolNode 的未知工具分支绕过异常处理器，替换其默认正文。
             reply = reply.model_copy(update={"content": _error_body("unknown_tool")})
+        if run.skills is not None and name in SKILL_TOOL_NAMES and reply.status == "success":
+            reply, deduplicated = commit_skill_reply(reply, state, skill_loads, messages, run.skills)
+            run.observer.emit(run.observer.current.get(), "skill_load",
+                              status="already_loaded" if deduplicated else "ok" if reply.status == "success" else "error",
+                              **run.observer.tool_metadata(name, reply.tool_call_id))
         body = _tool_body(reply)
         code = None
         if reply.status == "error":
@@ -282,6 +301,8 @@ def _execute_tools(
     elif fatal:
         update.update(status="failed", exit_reason=f"tool:{fatal}", error_code=fatal,
                       error_kind=fatal if fatal in ErrorKind else "tool_execution")
+    if run.skills is not None:
+        update["skill_loads"] = skill_loads
     return {**update, "messages": messages, "tool_trace": traces}
 
 
@@ -314,12 +335,15 @@ def _prepare_approval(
     """在独立提交步保存批次和预算，让 human_review 可以安全重跑。"""
     run = runtime.context
     request_id = str(uuid4())
+    calls = pending_calls(state)
+    targets = run.skills.approval_targets(calls, state.get("skill_loads", [])) if run.skills is not None else None
     run.observer.emit(run.observer.current.get(), "approval_requested", approval_id=request_id)
     return {
         "status": "pending_approval", "approval_status": "pending", "approval_id": request_id,
-        "approval_batch": fingerprint(pending_calls(state)), "approval_policy": signature,
+        "approval_batch": fingerprint(calls), "approval_policy": signature,
         "approval_budget": run.approval_budget(), "approval_trace_id": run.observer.trace_id,
         **({"approval_mcp_manifest": run.mcp_manifest} if run.mcp_manifest is not None else {}),
+        **({"approval_skill_targets": targets} if targets is not None else {}),
         "visited_nodes": ["prepare_approval"],
     }
 
@@ -346,6 +370,12 @@ def _human_review(
     reason = _budget_reason(state, max_rounds, max_tool_calls)
     if reason:
         return Command(update={**update, "status": "budget_exhausted", "exit_reason": reason}, goto="cancel_tools")
+    skills = run.skills
+    if (skills is not None and (skills.blocked or skills.stale_resources or skills.changed_calls)
+            and any(call["name"] not in SKILL_TOOL_NAMES for call in pending_calls(state))):
+        observer.emit(observer.current.get(), "approval_skill_context_changed", status="rejected")
+        return Command(update={**update, "approval_status": "rejected", "status": "rejected",
+                               "exit_reason": "skill_approval_changed"}, goto="cancel_tools")
     return Command(update={**update, "status": "running"}, goto="tools")
 
 
@@ -359,6 +389,8 @@ def _cancel_tools(state: AgentWorkflowState, *, names: frozenset[str]) -> dict[s
         "timed_out": "执行时间预算不足，未执行待审批工具。",
         "budget_exhausted": "执行次数预算不足，未执行待审批工具。",
     }[status]
+    if state["exit_reason"] == "skill_approval_changed":
+        result = "审批等待期间技能依据已变化，待执行批次已取消。请重新发起诊断。"
     return {"messages": messages, "tool_trace": traces, "visited_nodes": ["cancel_tools"], "result": result}
 
 
@@ -437,6 +469,9 @@ def build_agent_workflow(
     approval_tools: frozenset[str] = frozenset(),
     wall_clock: Callable[[], float] = time.time,
     mcp_config: "StdioConfig | HTTPConfig | None" = None,
+    skills_enabled: bool = False,
+    skills_root: str | Path = Path(".agents/skills"),
+    skills_max_bytes: int = DEFAULT_SKILL_BYTES,
 ) -> AgentWorkflow:
     """按阶段一默认额度绑定同一份白名单，编译同步 Agent Loop。"""
     if type(max_rounds) is not int or max_rounds < 1:
@@ -446,6 +481,13 @@ def build_agent_workflow(
     if max_attempts is not None and (type(max_attempts) is not int or not 1 <= max_attempts <= 11):
         raise ValueError("模型节点总尝试次数必须为 1 至 11 的整数")
     tools = registry.list_tools()
+    skill_root = Path(skills_root) if skills_enabled else None
+    if skill_root is not None:
+        if type(skills_max_bytes) is not int or skills_max_bytes <= 0:
+            raise ConfigurationError("技能累计载荷上限必须为正整数字节数。")
+        if any(registry.contains(name) for name in SKILL_TOOL_NAMES):
+            raise ConfigurationError("技能工具名与现有工具注册冲突。")
+        tools = [*tools, *SKILL_TOOLS]
     names = frozenset(tool.name for tool in tools)
     if approval_tools and (checkpointer is None or mcp_config is None and not approval_tools <= names):
         raise CheckpointError("invalid_approval_configuration")
@@ -470,7 +512,8 @@ def build_agent_workflow(
     signature = fingerprint({
         "approval_tools": sorted(approval_tools), "registered_tools": sorted(names), "settings": settings.model_dump(),
         "max_rounds": max_rounds, "max_tool_calls": max_tool_calls, "max_attempts": policy.max_attempts,
-        **mcp_policy,
+        **mcp_policy, **({"skills_root": str(skill_root), "skills_max_bytes": skills_max_bytes}
+                         if skill_root is not None else {}),
     }) if approval_tools else None
     # 查询入口也要认识审批节点，才能由 LangGraph 还原原生挂起任务。
     inspection = checkpointer is not None and llm is None and not names
@@ -512,5 +555,5 @@ def build_agent_workflow(
     return AgentWorkflow(
         graph.compile(checkpointer=checkpointer).with_config(recursion_limit=4 * max_rounds + 4 if signature
                                                             else 2 * max_rounds + 4),
-        settings, clock, wall_clock, signature, open_runtime_tools, approval_tools - names,
+        settings, clock, wall_clock, signature, open_runtime_tools, approval_tools - names, skill_root, skills_max_bytes,
     )

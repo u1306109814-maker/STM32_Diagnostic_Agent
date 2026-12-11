@@ -25,10 +25,13 @@ from stm32_diagnostic_agent.exceptions import BudgetExceeded, ConfigurationError
 NODE_NAMES = frozenset({"validate_input", "call_model", "tools", "budget_exhausted", "finalize",
                         "prepare_approval", "human_review", "cancel_tools",
                         "plan_diagnosis", "diagnostic_worker", "aggregate_results", "synthesize"})
-_TOOLS = frozenset({"get_device_id", "read_temperature", "read_voltage", "read_fault_code", "search_knowledge"})
+_TOOLS = frozenset({"get_device_id", "read_temperature", "read_voltage", "read_fault_code", "search_knowledge",
+                    "activate_skill", "read_skill_resource"})
 _KINDS = frozenset(ErrorKind) | {
     "model_response", "tool_execution", "task_timeout", "tool_timeout", "unknown_tool",
     "tool_failed", "storage", "not_found", "empty", "filtered",
+    "skill_unavailable", "skill_unknown", "skill_not_activated", "skill_changed", "skill_access_denied",
+    "skill_load_failed", "skill_budget_exhausted",
 }
 _REASONS = {
     "completed", "insufficient_evidence", "unresolved_tools", "model_budget", "tool_budget",
@@ -36,6 +39,7 @@ _REASONS = {
     "retry_exhausted", "internal_error", "configuration", "tool_protocol", "invalid_tool_association",
     "incomplete_answer", "empty_answer", "human_rejected", "no_tasks", "no_evidence", "all_tasks_failed",
     "partial_checks", "task_budget", "request_budget", "model_error", "invalid_citations",
+    "skill_approval_changed",
     "structured_invalid", "structured_unsupported", "structured_request_rejected", "output_validation",
     "rerank_fallback", "retrieval_error", "storage",
 }
