@@ -134,14 +134,12 @@ class MCPClient:
         self._connect_timeout = connect_timeout
         self._call_timeout = call_timeout
         self._client: Client | None = None
-        self._stack: AsyncExitStack | None = None
+        self._session_task: asyncio.Task[None] | None = None
+        self._stop: asyncio.Event | None = None
         self._owner: asyncio.Task | None = None
 
-    async def connect(self) -> Self:
-        """打开传输并由 SDK 自动协商，失败时逆序释放已打开的资源。"""
-        if self._owner is not None:
-            raise ConnectionError("MCP 客户端已连接或正在连接。")
-        self._owner = asyncio.current_task()
+    async def _session(self, ready: asyncio.Event, stop: asyncio.Event) -> None:
+        """SDK 的 AnyIO 作用域须由同一个任务打开和关闭，不能只把 aclose 移到新任务。"""
         try:
             async with AsyncExitStack() as stack:
                 stack.enter_context(safe_sdk_diagnostics())
@@ -161,7 +159,32 @@ class MCPClient:
                     self._client = await stack.enter_async_context(Client(
                         transport, mode="auto", cache=None, input_required_max_rounds=0,
                     ))
-                self._stack = stack.pop_all()
+                ready.set()
+                await stop.wait()
+        finally:
+            self._client = None
+            ready.set()  # 协商失败时也唤醒 connect，由它读取任务异常。
+
+    async def connect(self) -> Self:
+        """打开传输并由 SDK 自动协商，失败时逆序释放已打开的资源。"""
+        if self._owner is not None:
+            raise ConnectionError("MCP 客户端已连接或正在连接。")
+        self._owner = asyncio.current_task()
+        ready, stop = asyncio.Event(), asyncio.Event()
+        task = asyncio.create_task(self._session(ready, stop))
+        try:
+            try:
+                await ready.wait()
+            except asyncio.CancelledError as error:
+                if ready.is_set():
+                    stop.set()
+                else:
+                    task.cancel()
+                await self._wait_closed(task, error)
+                raise
+            if task.done():
+                task.result()
+            self._session_task, self._stop = task, stop
         except TimeoutError:
             raise RequestTimeout("MCP 连接或协商超时。") from None
         except (MCPError, ExceptionGroup) as error:
@@ -171,21 +194,37 @@ class MCPClient:
         except (ValueError, *_TRANSPORT_ERRORS):
             raise ConnectionError("无法启动或连接 MCP Server。") from None
         finally:
-            if self._stack is None:
-                self._client = None
+            if self._session_task is None:
                 self._owner = None
         return self
+
+    @staticmethod
+    async def _wait_closed(task: asyncio.Task[None], cancelled: asyncio.CancelledError | None = None) -> None:
+        """调用方取消时仍等待 SDK 完成清理，保留原取消语义。"""
+        with anyio.CancelScope(shield=True):
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError as error:
+                    cancelled = cancelled or error
+        if cancelled is not None:
+            if not task.cancelled() and task.exception() is not None:
+                cancelled.add_note("MCP 会话清理时发生异常。")
+            raise cancelled
+        task.result()
 
     async def close(self) -> None:
         """关闭 SDK 会话及传输，重复关闭已释放的连接没有额外操作。"""
         if self._owner is None:
             return
-        if self._owner is not asyncio.current_task() or self._stack is None:
+        if self._owner is not asyncio.current_task() or self._session_task is None or self._stop is None:
             raise ConnectionError("请在建立连接的异步任务中关闭 MCP 客户端。")
-        stack, self._stack = self._stack, None
+        task, self._session_task = self._session_task, None
+        self._stop.set()
+        self._stop = None
         self._client = None
         try:
-            await stack.aclose()
+            await self._wait_closed(task)
         except (ExceptionGroup, MCPError, *_TRANSPORT_ERRORS):
             raise ConnectionError("关闭 MCP 连接时传输异常。") from None
         finally:

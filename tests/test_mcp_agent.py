@@ -4,6 +4,7 @@ import asyncio
 import json
 import socket
 import sys
+import threading
 from unittest.mock import Mock
 
 from langchain_core.messages import AIMessage, ToolMessage
@@ -14,7 +15,7 @@ from stm32_diagnostic_agent.agent.loop import AgentLoop
 from stm32_diagnostic_agent.agent.mcp import run_with_mcp
 from stm32_diagnostic_agent.config import ExecutionSettings
 from stm32_diagnostic_agent.execution import current_execution
-from stm32_diagnostic_agent.mcp_client import StdioConfig
+from stm32_diagnostic_agent.mcp_client import MCPClient, StdioConfig
 from stm32_diagnostic_agent.tools.catalog import create_tool_registry
 from tests.test_mcp_client import (
     ORIGINAL_CONNECT, PROJECT_ROOT, allow_local_endpoint, http_server, run_async, stdio_processes,
@@ -139,8 +140,16 @@ def test_mcp_tool_uses_existing_agent_call_budget(stdio_config, stdio_processes,
 
 
 @pytest.mark.parametrize("deadline", ["tool_timeout", "task_timeout"])
-def test_real_mcp_wait_obeys_existing_deadline(deadline, stdio_config, stdio_processes, tmp_path):
+def test_real_mcp_wait_obeys_existing_deadline(deadline, stdio_config, stdio_processes, tmp_path, monkeypatch):
     """让真实 MCP 工具等待，验证任务和工具预算均可限制该次等待。"""
+    active = []
+    call_tool = MCPClient.call_tool
+
+    async def observe_call(self, *args, **kwargs):
+        active.append((asyncio.current_task(), threading.current_thread()))
+        return await call_tool(self, *args, **kwargs)
+
+    monkeypatch.setattr(MCPClient, "call_tool", observe_call)
     script = tmp_path / "slow_mcp.py"
     script.write_text(
         "import asyncio\n"
@@ -168,6 +177,9 @@ def test_real_mcp_wait_obeys_existing_deadline(deadline, stdio_config, stdio_pro
     assert result.tool_calls == 1 and result.retry_attempts == 0
     assert result.messages[-1].tool_call_id == "timeout"
     assert result.messages[-1].status == "error"
+    assert len(active) == 1
+    task, thread = active[0]
+    assert task.done() and not thread.is_alive()
     assert stdio_processes[0].returncode is not None
 
 

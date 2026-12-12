@@ -2,7 +2,9 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from concurrent.futures import CancelledError as FutureCancelledError
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from threading import Event
 
 from anyio.from_thread import BlockingPortal, start_blocking_portal
 from langchain_core.tools import BaseTool
@@ -43,12 +45,24 @@ async def _connection(client: MCPClient, execution: Execution) -> AsyncIterator[
 
 def _with_remaining[T](portal: BlockingPortal, execution: Execution, operation: Callable[[], Awaitable[T]]) -> T:
     """将异步操作交给同一事件循环，等待结束或撤销未完成的调用。"""
-    pending = portal.start_task_soon(_bounded, execution, operation)
+    finished = Event()
+
+    async def run() -> T:
+        try:
+            return await _bounded(execution, operation)
+        finally:
+            finished.set()
+
+    pending = portal.start_task_soon(run)
     try:
         return pending.result()
+    except FutureCancelledError:
+        # Portal 将协程取消映射为 Future 取消，不能让 Agent 将其捕获为普通工具失败。
+        raise asyncio.CancelledError from None
     finally:
-        if not pending.done():
-            pending.cancel()
+        if not pending.done() and pending.cancel():
+            # Future 立即标记取消，协程可能仍在清理；退出前不能关闭共用的会话。
+            finished.wait()
 
 
 @contextmanager
