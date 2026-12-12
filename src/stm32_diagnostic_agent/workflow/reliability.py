@@ -2,7 +2,7 @@
 
 import time
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
@@ -23,7 +23,7 @@ from stm32_diagnostic_agent.execution import Execution, execution_scope
 from stm32_diagnostic_agent.workflow.approval import (
     ApprovalBudget, Decision, approval_request, fingerprint, pending_calls, verify_decision, verify_pending,
 )
-from stm32_diagnostic_agent.workflow.checkpoint import CheckpointError, require_closed_thread, thread_config
+from stm32_diagnostic_agent.workflow.checkpoint import CheckpointError, admit_thread, require_closed_thread, thread_config
 from stm32_diagnostic_agent.workflow.observability import (
     NODE_NAMES, TokenUsage, TraceRecorder, safe_outcome, upload_langsmith,
 )
@@ -208,12 +208,17 @@ class AgentWorkflow:
             query = task.get("query")
             if not isinstance(query, str) or not query.strip():
                 raise ValueError("请输入非空的问题文本。")
-            require_closed_thread(self.get_state(config))
+            admission = admit_thread(config["configurable"]["thread_id"])
         elif "thread_id" in ((config or {}).get("configurable") or {}):
             raise CheckpointError("checkpoint_disabled")
-        return self._run(task, config, task_id=str(uuid4()) if self.approval_signature else None,
-                         progress=progress, trace_local=trace_local, trace_langsmith=trace_langsmith,
-                         trace_directory=trace_directory)
+        else:
+            admission = nullcontext()
+        with admission:
+            if self.graph.checkpointer is not None:
+                require_closed_thread(self.get_state(config))
+            return self._run(task, config, task_id=str(uuid4()) if self.approval_signature else None,
+                             progress=progress, trace_local=trace_local, trace_langsmith=trace_langsmith,
+                             trace_directory=trace_directory)
 
     def resume(
         self, config: RunnableConfig, approval_id: str, decision: Decision, *,
@@ -224,15 +229,16 @@ class AgentWorkflow:
         if not self.approval_signature:
             raise CheckpointError("approval_disabled")
         config = thread_config(config)
-        snapshot = self.get_state(config)
-        budget = verify_pending(snapshot, self.approval_signature)
-        payload = {"approval_id": approval_id, "decision": decision}
-        verify_decision(snapshot.values["approval_id"], payload)
-        return self._run(Command(resume={snapshot.interrupts[0].id: payload}), config,
-                         task_id=snapshot.values["task_id"], previous=snapshot.values, budget=budget,
-                         use_mcp=decision == "approve",
-                         progress=progress, trace_local=trace_local, trace_langsmith=trace_langsmith,
-                         trace_directory=trace_directory)
+        with admit_thread(config["configurable"]["thread_id"]):
+            snapshot = self.get_state(config)
+            budget = verify_pending(snapshot, self.approval_signature)
+            payload = {"approval_id": approval_id, "decision": decision}
+            verify_decision(snapshot.values["approval_id"], payload)
+            return self._run(Command(resume={snapshot.interrupts[0].id: payload}), config,
+                             task_id=snapshot.values["task_id"], previous=snapshot.values, budget=budget,
+                             use_mcp=decision == "approve",
+                             progress=progress, trace_local=trace_local, trace_langsmith=trace_langsmith,
+                             trace_directory=trace_directory)
 
     def _run(
         self, task: AgentInput | Command, config: RunnableConfig | None, *, task_id: str | None,

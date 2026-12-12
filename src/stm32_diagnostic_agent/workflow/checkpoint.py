@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
+from threading import Lock
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
@@ -29,6 +30,25 @@ class CheckpointError(ValueError):
     def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
+
+
+# 同进程的工作流共享准入记录，包括通过不同 SQLite 连接访问同一文件的实例。
+_active_threads: set[str] = set()
+_admission_lock = Lock()
+
+
+@contextmanager
+def admit_thread(thread_id: str) -> Iterator[None]:
+    """按已校验的会话 ID 拒绝并发写入。仅登记和清理时持锁，图执行期间不持锁。"""
+    with _admission_lock:
+        if thread_id in _active_threads:
+            raise CheckpointError("thread_busy")
+        _active_threads.add(thread_id)
+    try:
+        yield
+    finally:
+        with _admission_lock:
+            _active_threads.remove(thread_id)
 
 
 def thread_config(config: RunnableConfig | None) -> RunnableConfig:

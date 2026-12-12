@@ -1,10 +1,13 @@
 """离线验证人工审批、预算承接和跨进程恢复。"""
 
 import json
-from io import StringIO
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from io import StringIO
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -17,6 +20,7 @@ from stm32_diagnostic_agent.tools.registry import ToolRegistry
 from stm32_diagnostic_agent.workflow import __main__ as cli
 from stm32_diagnostic_agent.workflow import build_agent_workflow
 from stm32_diagnostic_agent.workflow.checkpoint import CheckpointError, open_checkpointer
+from stm32_diagnostic_agent.workflow.reliability import AgentRun, AgentWorkflow
 
 SECRET = "private-approval-marker"
 QUERY = {"query": f"模拟电压查询 {SECRET}"}
@@ -332,3 +336,95 @@ def test_changed_batch_or_invalid_budget_fails_closed():
         with pytest.raises(CheckpointError, match="approval_batch_changed"):
             graph.resume(_config(), first["approval_id"], "approve")
     assert not called and client.invoke.call_count == 1
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    ("approve", "approve"), ("approve", "reject"), ("reject", "approve"), ("approve", "invoke"),
+])
+@pytest.mark.parametrize("mode", ["memory", "sqlite"])
+def test_concurrent_approval(monkeypatch, tmp_path, first, second, mode):
+    client, tools, called = _dependencies(_batch("read_voltage"), _answer())
+    entered, release = Event(), Event()
+    restore = AgentRun.restore
+    reads = []
+    get_state = AgentWorkflow.get_state
+
+    def track_read(self, config):
+        reads.append(self)
+        return get_state(self, config)
+
+    def pause_after_restore(self, budget, state):
+        restore(self, budget, state)
+        entered.set()
+        assert release.wait(10)
+
+    path = tmp_path / "shared.sqlite3" if mode == "sqlite" else None
+    with (open_checkpointer(mode, path) as saver,
+          (open_checkpointer("sqlite", path) if path else nullcontext(saver)) as other,
+          ThreadPoolExecutor(1) as pool):
+        graph = build_agent_workflow(client, tools, checkpointer=saver, approval_tools=POLICY)
+        peer = build_agent_workflow(client, tools, checkpointer=other, approval_tools=POLICY)
+        approval_id = graph.invoke(QUERY, _config())["approval_id"]
+        monkeypatch.setattr(AgentRun, "restore", pause_after_restore)
+        monkeypatch.setattr(AgentWorkflow, "get_state", track_read)
+        future = pool.submit(graph.resume, _config(), approval_id, first)
+        try:
+            assert entered.wait(10)
+            with pytest.raises(CheckpointError, match="^thread_busy$"):
+                if second == "invoke":
+                    peer.invoke(QUERY, _config())
+                else:
+                    peer.resume(_config(), approval_id, second)
+            assert reads == [graph]
+        finally:
+            release.set()
+        result = future.result(timeout=10)
+        expected = "completed" if first == "approve" else "rejected"
+        assert result["status"] == peer.get_state(_config()).values["status"] == expected
+        with pytest.raises(CheckpointError, match="approval_not_pending"):
+            peer.resume(_config(), approval_id, "approve")
+        assert called == (["read_voltage"] if first == "approve" else [])
+
+
+def test_concurrent_invoke_blocks_resume_but_allows_another_thread_id():
+    client, tools, called = _dependencies()
+    entered, release = Event(), Event()
+
+    def pause_model(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return _batch("read_voltage")
+
+    client.invoke.side_effect = pause_model
+    other_client, other_tools, _ = _dependencies(_answer())
+    with open_checkpointer("memory") as saver, ThreadPoolExecutor(1) as pool:
+        graph = build_agent_workflow(client, tools, checkpointer=saver, approval_tools=POLICY)
+        peer = build_agent_workflow(other_client, other_tools, checkpointer=saver, approval_tools=POLICY)
+        future = pool.submit(graph.invoke, QUERY, _config())
+        try:
+            assert entered.wait(10)
+            with pytest.raises(CheckpointError, match="^thread_busy$"):
+                peer.resume(_config(), "stale", "approve")
+            with pytest.raises(CheckpointError, match="^thread_busy$"):
+                graph.invoke(QUERY, _config())
+            assert peer.invoke(QUERY, _config("independent"))["status"] == "completed"
+        finally:
+            release.set()
+        pending = future.result(timeout=10)
+        assert peer.resume(_config(), pending["approval_id"], "reject")["status"] == "rejected"
+        assert not called
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_concurrent_admission_released_after_restore_failure(monkeypatch, failure):
+    client, tools, called = _dependencies(_batch("read_voltage"), _answer())
+    with open_checkpointer("memory") as saver:
+        graph = build_agent_workflow(client, tools, checkpointer=saver, approval_tools=POLICY)
+        approval_id = graph.invoke(QUERY, _config())["approval_id"]
+        with monkeypatch.context() as patch:
+            patch.setattr(AgentRun, "restore", Mock(side_effect=failure))
+            with pytest.raises(failure):
+                graph.resume(_config(), approval_id, "approve")
+        assert not called
+        assert graph.resume(_config(), approval_id, "approve")["status"] == "completed"
+        assert called == ["read_voltage"]
