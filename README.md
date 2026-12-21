@@ -4,6 +4,36 @@
 阶段一已完成模拟设备工具、独立 RAG 问答、Agent 循环、结构化诊断和执行控制。
 验收结果、核心接口与维护边界见 [阶段一验收报告](docs/阶段一验收报告.md)。
 
+## 进程内 AgentService
+
+宿主使用现有 `build_agent_workflow()` 创建启用 Checkpointer 的工作流，在保存器的有效期内复用 `AgentService`。调用示例使用模拟模型，整个示例无需配置 LLM。
+
+```python
+from unittest.mock import Mock
+
+from langchain_core.messages import AIMessage
+from stm32_diagnostic_agent.service import AgentService, ExecutionContext
+from stm32_diagnostic_agent.tools.catalog import create_tool_registry
+from stm32_diagnostic_agent.workflow import build_agent_workflow
+from stm32_diagnostic_agent.workflow.checkpoint import open_checkpointer
+
+model = Mock()
+model.invoke.return_value = AIMessage(content="当前缺少设备读数，请先核对串口配置。")
+owners = {"session-1": "user-1"}
+context = ExecutionContext("user-1", "task-1", "session-1", "trace-1")
+
+with open_checkpointer("memory") as saver:
+    workflow = build_agent_workflow(model, create_tool_registry(), checkpointer=saver)
+    service = AgentService(workflow, owner_of=owners.get)
+    output = service.invoke({"query": "设备启动后串口无输出"}, context=context, progress=print)
+    print(output.status, output.answer)
+    print(service.get_status(context=context))
+```
+
+`ExecutionContext` 和会话归属由可信宿主管理。会话 ID 在保存器范围内唯一，归属在会话期间固定。若输出为 `pending_approval`，宿主核验审批者后，用相同用户、任务和会话 ID，以及新的 `trace_id` 调用 `service.resume(output.approval_id, "approve", context=resume_context)`。原工作流继续验证审批、工具契约及累计预算。公开输出只提供诊断结果、证据块 ID、必要计数及待审批工具名称等投影字段。
+
+`progress` 同步接收 `ServiceEvent`。每段的 `sequence` 从 1 开始，事件类型包括 `node_completed`、`resumed`、`paused`、`finished` 和异常时的 `failed`。宿主应使用短时回调。同一会话的执行和审批恢复沿用工作流的同进程互斥，状态读取返回最新可用检查点的摘要。
+
 ## 阶段四 LangGraph Agent Skills
 
 使用 `--agent --skills` 启用项目级技能。默认扫描 `.agents/skills/`，可用 `--skills-root` 指定可信本地目录。模型先看到名称和描述，需要技能时才调用 `activate_skill`。参考资料由后续批次的 `read_skill_resource` 按需读取。同批次首次激活与读取时，读取会被拒绝，模型可在下一批次重试。
