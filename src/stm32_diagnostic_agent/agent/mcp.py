@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import CancelledError as FutureCancelledError
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from threading import Event
 
@@ -55,7 +56,15 @@ def _with_remaining[T](portal: BlockingPortal, execution: Execution, operation: 
 
     pending = portal.start_task_soon(run)
     try:
-        return pending.result()
+        if execution.control is None:
+            return pending.result()
+        while True:
+            try:
+                return pending.result(timeout=0.1)
+            except FutureTimeoutError:
+                if pending.done():
+                    return pending.result()
+                execution.control.check()
     except FutureCancelledError:
         # Portal 将协程取消映射为 Future 取消，不能让 Agent 将其捕获为普通工具失败。
         raise asyncio.CancelledError from None

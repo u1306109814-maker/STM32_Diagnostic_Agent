@@ -6,6 +6,38 @@
 
 ## 进程内 AgentService
 
+### PostgreSQL 长任务服务
+
+阶段 6.5 增加了基于 PostgreSQL 的任务队列。每个 Uvicorn Worker 启动一个调度器和两个同步 Agent 执行名额。HTTP 提交收到 202 后可关闭连接，再按任务 ID 查询。
+
+在工程根目录安装可选依赖，并对专用 PostgreSQL 数据库执行一次迁移。通过进程环境提供 `STM32_TASK_DSN` 和 `STM32_TASK_LOCAL_TOKEN`。DSN 使用 `postgresql://`，本地令牌用于 `Authorization: Bearer ...`，服务身份固定为 `local-diagnostic-user`。可信宿主可通过 `create_app` 注入自己的身份依赖。
+
+本地工厂适用于绑定 `127.0.0.1` 的测试环境。升级已有 6.5.8-2 实例时，先停止所有 Worker 再执行迁移。迁移会补齐历史 Pending Writes 的任务归属。验收使用 PostgreSQL 17.12、LangGraph Checkpoint PostgreSQL 3.3.0 和 psycopg 3.2.9。本机 Windows 应用控制曾拦截 3.3.10 的二进制扩展。
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py -m pip install -e '.[server,mcp]'
+& $py -m stm32_diagnostic_agent.tasks.migrate
+& $py -m uvicorn stm32_diagnostic_agent.tasks.api:create_local_app --factory --host 127.0.0.1 --port 8000 --workers 4
+```
+
+使用现有 .env 配置模型。可设置 `STM32_TASK_MCP=stdio` 启用 MCP，设置 `STM32_TASK_SKILLS=1` 启用 Skills。诊断知识库沿用现有 Chroma。多 Worker 运行期间将知识库作为只读资源使用。
+
+| 接口 | 输入 |
+|---|---|
+| `POST /tasks` | `Idempotency-Key` 请求头，JSON 含 `thread_id` 和 `query` |
+| `GET /tasks/{task_id}` | 任务 ID |
+| `POST /tasks/{task_id}/cancel` | 任务 ID |
+| `POST /tasks/{task_id}/approvals/{approval_id}` | JSON 含 `decision`，值为 `approve` 或 `reject` |
+
+任务超时使用现有 Agent 配置。运行中的同步调用收到取消或超时时，执行名额保留到线程退出和资源回收完成。审批、失败或取消后的检查点无法安全闭合时保留会话冻结，`NEEDS_REVIEW` 需要人工核验。服务端 Checkpoint 由数据库触发器约束，通过任意独立 SQLite CLI 会话仍可使用原有 CLI。
+
+PostgreSQL 在写入事务内校验租约，并根据持锁任务行生成 Checkpoint 归属。Checkpoint、Blob 和 Pending Writes 都受保护。只有确知未开始的任务、可恢复的审批或确认已结束的快照可自动协调。外部工具回执不明确时保留人工核验。
+
+PostgreSQL 集成测试使用 `STM32_TASK_TEST_DSN` 指向专用测试数据库，每例创建并清理随机 Schema。测试使用模拟模型；运行方式和恢复范围见 [6.5 开发记录](docs/6.5长任务管理开发记录.md)。
+
+### 进程内调用示例
+
 宿主使用现有 `build_agent_workflow()` 创建启用 Checkpointer 的工作流，在保存器的有效期内复用 `AgentService`。调用示例使用模拟模型，整个示例无需配置 LLM。
 
 ```python

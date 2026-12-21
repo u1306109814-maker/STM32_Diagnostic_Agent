@@ -99,6 +99,7 @@ class Execution:
         self.retry_llm = retry_llm
         self.on_retry = on_retry
         self.admit_request = admit_request
+        self.control = None
         self.request_attempts = 0
         self.model_request_attempts = 0
         self.report_model_calls = 0
@@ -106,6 +107,8 @@ class Execution:
 
     def remaining(self) -> float:
         """返回当前可用秒数，截止时间已到则抛出对应预算异常。"""
+        if self.control is not None:
+            self.control.check()
         now = self.clock()
         if now >= self.deadline:
             raise BudgetExceeded("task_timeout")
@@ -129,6 +132,11 @@ class Execution:
 
 
 _CURRENT: ContextVar[Execution | None] = ContextVar("agent_execution", default=None)
+execution_control: ContextVar = ContextVar("agent_execution_control", default=None)
+
+
+class ExecutionStopped(BaseException):
+    """Unwind graph execution without producing a tool failure or retry."""
 
 
 @contextmanager

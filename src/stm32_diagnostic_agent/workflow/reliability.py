@@ -19,7 +19,7 @@ from langsmith import tracing_context
 
 from stm32_diagnostic_agent.config import ExecutionSettings
 from stm32_diagnostic_agent.exceptions import BudgetExceeded, LLMError
-from stm32_diagnostic_agent.execution import Execution, execution_scope
+from stm32_diagnostic_agent.execution import Execution, execution_control, execution_scope
 from stm32_diagnostic_agent.workflow.approval import (
     ApprovalBudget, Decision, approval_request, fingerprint, pending_calls, verify_decision, verify_pending,
 )
@@ -149,8 +149,12 @@ def run_bounded_tool(
         try:
             with execution_scope(execution), execution.tool():
                 admitted = True
-                run.tool_call_count += 1
-                reply = execute(request)
+                control = execution.control
+                if control is None:
+                    run.tool_call_count += 1
+                    reply = execute(request)
+                else:
+                    reply = control.tool(request, execute)
                 execution.remaining()
                 span.outcome["status"] = "error" if reply.status == "error" else "ok"
                 return reply
@@ -263,6 +267,14 @@ class AgentWorkflow:
 
         run = AgentRun(Execution(self.settings, clock=self.clock, wall_time=self.wall_clock,
                                  retry_llm=False, on_retry=on_retry), observer, task_id=task_id)
+        control = execution_control.get()
+        if control is not None:
+            run.execution.control = control
+            run.execution.admit_request = control.admit
+            run.execution.sleep = control.sleep
+            config = {**config, "metadata": {**config.get("metadata", {}), **control.metadata}}
+            run.execution.remaining()
+            control.admit()
         if budget is not None:
             run.restore(budget, previous)
         # 自动追踪会捕获原始输入及子调用。云端选项使用下方独立的安全投影。
