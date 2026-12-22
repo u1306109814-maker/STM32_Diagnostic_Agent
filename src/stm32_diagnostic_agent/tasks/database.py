@@ -11,6 +11,8 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import registry, sessionmaker
 
+from stm32_diagnostic_agent.tasks.events import BUSINESS_STATUSES
+
 metadata = MetaData()
 mapper = registry(metadata=metadata)
 
@@ -142,8 +144,10 @@ class Repository:
                 raise TaskError("thread_frozen")
             if row(s, f"SELECT id FROM agent_tasks WHERE thread_id=:thread_id AND status NOT IN ({TERMINAL})", data):
                 raise TaskError("thread_busy")
-            return row(s, """INSERT INTO agent_tasks(id,thread_id,owner,idem,query,request_hash,status)
+            created = row(s, """INSERT INTO agent_tasks(id,thread_id,owner,idem,query,request_hash,status)
                              VALUES (:id,:thread_id,:owner,:idem,:query,:digest,'QUEUED') RETURNING *""", data)
+            self.append_business_event(s, created["id"], "task_created", {"status": "QUEUED"})
+            return created
 
     def get(self, owner, task_id):
         with self.session() as s:
@@ -162,6 +166,8 @@ class Repository:
             if approval_id is not None:
                 if task["status"] != "WAITING_APPROVAL" or task["approval_id"] != approval_id:
                     raise TaskError("approval_not_pending")
+                if decision not in ("approve", "reject"):
+                    raise TaskError("invalid_approval_decision")
                 if not row(s, """UPDATE agent_approvals SET decision=:decision
                                   WHERE id=:approval AND task_id=:id AND decision IS NULL RETURNING id""", data):
                     raise TaskError("approval_not_pending")
@@ -176,9 +182,15 @@ class Repository:
                 action, status = task["action"], "RUNNING"
             else:
                 return task
-            return row(s, """UPDATE agent_tasks SET action=:action,status=:status,
+            updated = row(s, """UPDATE agent_tasks SET action=:action,status=:status,
                              cancel=:cancel WHERE id=:id RETURNING *""",
                        {**data, "action": action, "status": status, "cancel": int(approval_id is None)})
+            if approval_id is not None:
+                self.append_business_event(s, task_id, "approval_decided", {"decision": decision})
+            elif not task["cancel"]:
+                self.append_business_event(s, task_id, "cancel_requested", {})
+            self.append_status_change(s, task, status)
+            return updated
 
     def claim(self, worker, lease):
         with self.session.begin() as s:
@@ -191,9 +203,11 @@ class Repository:
             data = {**job, "token": token, "trace": uuid4().hex, "worker": worker, "seconds": lease}
             s.execute(text("""INSERT INTO agent_attempts(trace,task_id,worker,token)
                               VALUES (:trace,:id,:worker,:token)"""), data)
-            return row(s, """UPDATE agent_tasks SET worker=:worker,token=:token,trace=:trace,status='RUNNING',
+            claimed = row(s, """UPDATE agent_tasks SET worker=:worker,token=:token,trace=:trace,status='RUNNING',
                               heartbeat=clock_timestamp(),lease=clock_timestamp()+make_interval(secs=>:seconds)
                               WHERE id=:id RETURNING *""", data)
+            self.append_status_change(s, job, "RUNNING")
+            return claimed
 
     def guard(self, session, job):
         found = row(session, f"SELECT * FROM agent_tasks WHERE {FENCE} FOR UPDATE", job)
@@ -234,3 +248,58 @@ class Repository:
             s.execute(text("""UPDATE agent_tasks SET status=:status,action=:action,error='lease_expired',lease=NULL
                               WHERE id=:id"""), {**job, "status": status, "action": action})
             s.execute(text("""UPDATE agent_attempts SET finished=clock_timestamp() WHERE trace=:trace"""), job)
+            self.append_status_change(s, job, status)
+
+    @staticmethod
+    def append_business_event(session, task_id, kind, data):
+        """Append after the caller locks or inserts the task in this transaction."""
+        if kind in ("task_created", "task_status_changed"):
+            valid = data.keys() == {"status"} and data["status"] in BUSINESS_STATUSES
+        elif kind == "approval_decided":
+            valid = data.keys() == {"decision"} and data["decision"] in ("approve", "reject")
+        else:
+            valid = kind == "cancel_requested" and not data
+        if not valid:
+            raise ValueError("invalid business event")
+        session.execute(text("""INSERT INTO agent_events(task_id,kind,data)
+                             VALUES (:id,:kind,CAST(:data AS jsonb))"""),
+                        {"id": task_id, "kind": kind, "data": json.dumps(data)})
+
+    def append_status_change(self, session, task, status):
+        if task["status"] != status:
+            self.append_business_event(session, task["id"], "task_status_changed", {"status": status})
+
+    def append_progress(self, job, kind, sequence, data):
+        with self.session.begin() as s:
+            self.guard(s, job)
+            s.execute(text("""INSERT INTO agent_events(task_id,trace_id,sequence,kind,data)
+                              VALUES (:id,:trace,:sequence,:kind,CAST(:data AS jsonb))
+                              ON CONFLICT ON CONSTRAINT agent_event_progress_unique DO NOTHING"""),
+                      {**job, "sequence": sequence, "kind": kind, "data": json.dumps(data)})
+
+    def read_events(self, owner, task_id, after, limit=100, *, validate=False):
+        if not 1 <= limit <= 100:
+            raise ValueError("invalid event batch size")
+        # One MVCC snapshot sees both the final event and its terminal status.
+        with self.session() as s:
+            result = s.execute(text("""
+                SELECT t.status, CASE WHEN :validate THEN COALESCE((
+                    SELECT max(event_id) FROM agent_events WHERE task_id=t.id
+                ), 0) END AS latest, e.event_id, e.task_id, e.trace_id, e.sequence,
+                e.kind, e.data, e.created_at
+                FROM agent_tasks t
+                LEFT JOIN LATERAL (
+                    SELECT * FROM agent_events WHERE task_id=t.id AND event_id>:after
+                    ORDER BY event_id LIMIT :limit
+                ) e ON true
+                WHERE t.id=:id AND t.owner=:owner
+                ORDER BY e.event_id
+            """), {"owner": owner, "id": task_id, "after": after, "limit": limit,
+                  "validate": validate}).mappings().all()
+        if not result:
+            raise TaskError("not_found")
+        if validate and after > result[0]["latest"]:
+            raise TaskError("invalid_event_cursor")
+        fields = ("event_id", "task_id", "trace_id", "sequence", "kind", "data", "created_at")
+        return result[0]["status"], [{key: item[key] for key in fields}
+                                     for item in result if item["event_id"] is not None]

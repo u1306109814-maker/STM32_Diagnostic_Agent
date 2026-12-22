@@ -29,12 +29,28 @@ $py = '.\.venv\Scripts\python.exe'
 | `GET /tasks/{task_id}` | 任务 ID |
 | `POST /tasks/{task_id}/cancel` | 任务 ID |
 | `POST /tasks/{task_id}/approvals/{approval_id}` | JSON 含 `decision`，值为 `approve` 或 `reject` |
+| `GET /tasks/{task_id}/events` | SSE 事件流，可用 `Last-Event-ID` 或 `after` 续传 |
 
 任务超时使用现有 Agent 配置。运行中的同步调用收到取消或超时时，执行名额保留到线程退出和资源回收完成。审批、失败或取消后的检查点无法安全闭合时保留会话冻结，`NEEDS_REVIEW` 需要人工核验。服务端 Checkpoint 由数据库触发器约束，通过任意独立 SQLite CLI 会话仍可使用原有 CLI。
 
 PostgreSQL 在写入事务内校验租约，并根据持锁任务行生成 Checkpoint 归属。Checkpoint、Blob 和 Pending Writes 都受保护。只有确知未开始的任务、可恢复的审批或确认已结束的快照可自动协调。外部工具回执不明确时保留人工核验。
 
 PostgreSQL 集成测试使用 `STM32_TASK_TEST_DSN` 指向专用测试数据库，每例创建并清理随机 Schema。测试使用模拟模型；运行方式和恢复范围见 [6.5 开发记录](docs/6.5长任务管理开发记录.md)。
+
+### 订阅实时事件
+
+先停止 Worker 并执行上面的迁移命令，将数据库升级到 `0003_agent_events`。以下命令从第一条事件开始读取。续传时用 `Last-Event-ID` 请求头发送最后成功处理的事件 ID。
+
+```powershell
+curl.exe -N -H ("Authorization: Bearer " + $env:STM32_TASK_LOCAL_TOKEN) "http://127.0.0.1:8000/tasks/<task_id>/events"
+curl.exe -N -H ("Authorization: Bearer " + $env:STM32_TASK_LOCAL_TOKEN) -H "Last-Event-ID: 108" "http://127.0.0.1:8000/tasks/<task_id>/events"
+```
+
+服务每批最多读取 100 条，空闲时每秒查询，约 15 秒发送一次注释心跳。等待审批及人工核验可保持订阅。任务终态的剩余事件发完后关闭流，已经读完时返回 HTTP 204。任务的权威状态和审批详情通过 `GET /tasks/{task_id}` 查询。HTTP 断线只结束订阅，后台任务可继续执行。
+
+浏览器原生 `EventSource` 无法设置自定义 Bearer 请求头。本地测试使用支持请求头的 HTTP 流式客户端。事件与迁移细节见 [6.6 实时事件开发记录](docs/6.6实时事件开发记录.md)。
+
+没有 `Last-Event-ID` 时，客户端也可用 `?after=108` 从该位置之后读取。补发覆盖已持久化的事件。普通进度写入失败时该条进度可能缺失，关键业务事件和状态变更同步提交。慢客户端可能长时间占用 HTTP 连接，当前 SSE 实现没有 ASGI 发送超时。
 
 ### 进程内调用示例
 

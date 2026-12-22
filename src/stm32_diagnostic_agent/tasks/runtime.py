@@ -19,6 +19,7 @@ from stm32_diagnostic_agent.execution import ExecutionStopped, execution_control
 from stm32_diagnostic_agent.service import AgentService, ExecutionContext
 from stm32_diagnostic_agent.tasks.checkpoints import open_saver
 from stm32_diagnostic_agent.tasks.database import OwnershipLost, row
+from stm32_diagnostic_agent.tasks.events import project_progress
 from stm32_diagnostic_agent.workflow.approval import verify_pending
 from stm32_diagnostic_agent.workflow.checkpoint import require_closed_thread
 
@@ -44,6 +45,18 @@ class Control:
     def sleep(self, seconds):
         self.stop.wait(seconds)
         self.check()
+
+    def progress(self, event):
+        data = project_progress(self.job, event)
+        if data is None:
+            return
+        try:
+            self.repo.append_progress(self.job, event.kind, event.sequence, data)
+        except OwnershipLost:
+            self.stop.set()
+            raise ExecutionStopped() from None
+        # ServiceEvent disables this callback on an ordinary persistence exception.
+        # ExecutionStopped crosses that boundary and stops the execution itself.
 
     def admit(self):
         self.check()
@@ -171,9 +184,9 @@ class Runtime:
                 binding = execution_control.set(control)
                 try:
                     if job["action"] == "INVOKE":
-                        output = service.invoke({"query": job["query"]}, context=context)
+                        output = service.invoke({"query": job["query"]}, context=context, progress=control.progress)
                     else:
-                        output = service.resume(job["approval_id"], decision, context=context)
+                        output = service.resume(job["approval_id"], decision, context=context, progress=control.progress)
                     snapshot = workflow.get_state(config)
                     if output.status == "pending_approval":
                         self._verify_snapshot(job, snapshot)
@@ -275,6 +288,7 @@ class Runtime:
                        "result": json.dumps(result), "error": "execution_uncertain" if status == "NEEDS_REVIEW" else None,
                        "delay": 1 if outcome[0] == "REQUEUE" else 0})
             s.execute(text("UPDATE agent_attempts SET finished=clock_timestamp() WHERE trace=:trace"), job)
+            self.repo.append_status_change(s, task, status)
 
     def _reconcile_one(self):
         """Recover verified final or approval snapshots, never run graph nodes here."""
@@ -309,11 +323,14 @@ class Runtime:
                         s.execute(text("""UPDATE agent_tasks SET status='WAITING_APPROVAL',
                                           approval_id=:approval,error=NULL WHERE id=:id"""),
                                   {**job, "approval": approval_id})
+                        self.repo.append_status_change(s, job, "WAITING_APPROVAL")
                     elif state.get("status") in SUCCESS | {"rejected"} and not snapshot.interrupts:
                         require_closed_thread(snapshot)
+                        status = "CANCELLED" if job["cancel"] or state["status"] == "rejected" else "SUCCEEDED"
                         s.execute(text("""UPDATE agent_tasks SET status=:status,error=NULL,
                                           result=CAST(:result AS jsonb) WHERE id=:id"""),
-                                  {**job, "status": "CANCELLED" if job["cancel"] or state["status"] == "rejected" else "SUCCEEDED",
+                                  {**job, "status": status,
                                    "result": json.dumps({"answer": state.get("result"), "status": state["status"]})})
+                        self.repo.append_status_change(s, job, status)
                 except (ValueError, OwnershipLost):
                     return
