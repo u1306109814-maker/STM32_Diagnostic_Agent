@@ -16,6 +16,7 @@ from mcp.types import CallToolResult, TextContent, Tool
 from pydantic import ValidationError as InputValidationError
 
 from stm32_diagnostic_agent.exceptions import ConfigurationError, ErrorKind, RequestError
+from stm32_diagnostic_agent.execution import current_execution
 from stm32_diagnostic_agent.mcp_client.client import ConnectionError, ProtocolError, RequestTimeout
 from stm32_diagnostic_agent.tools.devices import DeviceIdInput
 from stm32_diagnostic_agent.tools.registry import ToolRegistry
@@ -148,6 +149,10 @@ def _adapt_tool(tool: Tool, name: str, source: str, call: Callable[[str, dict], 
             raise RequestError("MCP 工具执行失败，未获得设备数据。", code="mcp_tool_error")
 
         content = result.structured_content
+        execution = current_execution()
+        control = execution.control if execution is not None else None
+        if control is not None and control.repo.secure_mode and not isinstance(content, dict):
+            raise RequestError("Structured MCP device response required.", code="mcp_invalid_result")
         if isinstance(content, dict):
             _bound_result(content)
         if output_validator is not None and (content is None or not output_validator.is_valid(content)):

@@ -52,6 +52,18 @@ curl.exe -N -H ("Authorization: Bearer " + $env:STM32_TASK_LOCAL_TOKEN) -H "Last
 
 没有 `Last-Event-ID` 时，客户端也可用 `?after=108` 从该位置之后读取。补发覆盖已持久化的事件。普通进度写入失败时该条进度可能缺失，关键业务事件和状态变更同步提交。慢客户端可能长时间占用 HTTP 连接，当前 SSE 实现没有 ASGI 发送超时。
 
+### 多用户安全服务（6.7）
+
+安装 `.[server,mcp]`，停止旧 Worker 后执行迁移至 `0004_agent_security`。设置 `STM32_TASK_DSN`、`STM32_TASK_REDIS_URL`、`STM32_TASK_JWT_SECRET`、`STM32_TASK_JWT_ISSUER` 和 `STM32_TASK_JWT_AUDIENCE`。所有 Worker 使用相同签发配置。
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py -m stm32_diagnostic_agent.tasks.migrate
+& $py -m uvicorn stm32_diagnostic_agent.tasks.api:create_secure_app --factory --host 127.0.0.1 --port 8000 --workers 4
+```
+
+预配置用户和设备授权后，通过 `python -m stm32_diagnostic_agent.tasks.auth --user-id <用户ID> --ttl 300` 离线签发测试 JWT。任务需要显式传入 `device_id`。`create_local_app` 继续提供单身份兼容入口。初始化方式、审批请求和 SSE 示例见 [6.7 安全与权限开发记录](docs/6.7安全与权限开发记录.md)。
+
 ### 进程内调用示例
 
 宿主使用现有 `build_agent_workflow()` 创建启用 Checkpointer 的工作流，在保存器的有效期内复用 `AgentService`。调用示例使用模拟模型，整个示例无需配置 LLM。

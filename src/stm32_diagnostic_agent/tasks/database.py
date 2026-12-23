@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import registry, sessionmaker
 
 from stm32_diagnostic_agent.tasks.events import BUSINESS_STATUSES
+from stm32_diagnostic_agent.tasks.policy import is_valid_device_id, known_device_ids, role_allows
 
 metadata = MetaData()
 mapper = registry(metadata=metadata)
@@ -109,12 +110,72 @@ def row(session, statement, params):
 
 
 class Repository:
-    def __init__(self, dsn):
+    def __init__(
+        self,
+        dsn,
+        *,
+        secure_mode: bool = False,
+        max_active_per_user: int | None = None,
+        max_running_per_user: int | None = None,
+        approval_ttl_seconds: int = 900,
+        device_path: str = "data/mock/devices.json",
+    ):
+        self.secure_mode = bool(secure_mode)
+        self.max_active_per_user = 5 if (self.secure_mode and max_active_per_user is None) else max_active_per_user
+        self.max_running_per_user = 2 if (self.secure_mode and max_running_per_user is None) else max_running_per_user
+        self.approval_ttl_seconds = int(approval_ttl_seconds)
+        self.device_path = device_path
         self.engine = create_engine(dsn.replace("postgresql://", "postgresql+psycopg://", 1),
                                     pool_pre_ping=True, pool_size=5, max_overflow=5,
                                     pool_timeout=5,
                                     connect_args={"connect_timeout": 5, "options": self._connection_options(dsn)})
         self.session = sessionmaker(self.engine)
+
+    def upsert_user(self, user_id: str, role: str, *, enabled: bool = True) -> None:
+        with self.session.begin() as s:
+            s.execute(text("""
+                INSERT INTO agent_users(id, role, enabled, updated_at)
+                VALUES (:id, :role, :enabled, clock_timestamp())
+                ON CONFLICT (id) DO UPDATE
+                SET role = EXCLUDED.role, enabled = EXCLUDED.enabled, updated_at = clock_timestamp()
+            """), {"id": user_id, "role": role, "enabled": enabled})
+
+    def set_device_permission(
+        self,
+        user_id: str,
+        device_id: str,
+        *,
+        can_read: bool = False,
+        can_write: bool = False,
+        can_approve: bool = False,
+    ) -> None:
+        with self.session.begin() as s:
+            s.execute(text("""
+                INSERT INTO agent_device_permissions(user_id, device_id, can_read, can_write, can_approve)
+                VALUES (:user_id, :device_id, :can_read, :can_write, :can_approve)
+                ON CONFLICT (user_id, device_id) DO UPDATE
+                SET can_read = EXCLUDED.can_read,
+                    can_write = EXCLUDED.can_write,
+                    can_approve = EXCLUDED.can_approve
+            """), {
+                "user_id": user_id, "device_id": device_id,
+                "can_read": can_read, "can_write": can_write, "can_approve": can_approve,
+            })
+
+    @staticmethod
+    def _get_user(session, user_id: str, *, for_update: bool = False):
+        suffix = " FOR UPDATE" if for_update else ""
+        return row(session, f"SELECT id, role, enabled FROM agent_users WHERE id=:id{suffix}", {"id": user_id})
+
+    @staticmethod
+    def _get_device_perm(session, user_id: str, device_id: str | None):
+        if not device_id:
+            return None
+        return row(session, """
+            SELECT can_read, can_write, can_approve
+            FROM agent_device_permissions
+            WHERE user_id=:user_id AND device_id=:device_id
+        """, {"user_id": user_id, "device_id": device_id})
 
     @staticmethod
     def _connection_options(dsn):
@@ -123,54 +184,185 @@ class Repository:
         options = conninfo_to_dict(dsn).get("options", "")
         return f"{options} -c lock_timeout=1500ms -c statement_timeout=5000ms"
 
-    def submit(self, owner, thread_id, idem, query):
-        digest = sha256(json.dumps([thread_id, query], ensure_ascii=False).encode()).hexdigest()
-        data = dict(owner=owner, thread_id=thread_id, idem=idem, query=query, id=uuid4().hex, digest=digest)
+    def submit(self, owner, thread_id, idem, query, *, device_id=None):
+        if self.secure_mode:
+            if not is_valid_device_id(device_id) or device_id not in known_device_ids(self.device_path):
+                raise TaskError("invalid_device")
+            digest = sha256(json.dumps([thread_id, device_id, query], ensure_ascii=False).encode()).hexdigest()
+        else:
+            digest = sha256(json.dumps([thread_id, query], ensure_ascii=False).encode()).hexdigest()
+        data = dict(owner=owner, thread_id=thread_id, idem=idem, query=query,
+                    device_id=device_id, id=uuid4().hex, digest=digest)
         with self.session.begin() as s:
             # Serialize repeated idempotency keys even when they target different threads.
             s.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 1))"),
                       {"key": f"{len(owner)}:{owner}{idem}"})
+            if self.secure_mode:
+                user = self._get_user(s, owner, for_update=True)
+                if not user or not user["enabled"]:
+                    raise TaskError("user_disabled")
+                if not role_allows(user["role"], "diagnose_read"):
+                    raise TaskError("role_forbidden")
+                perm = self._get_device_perm(s, owner, device_id)
+                if not perm or not perm["can_read"]:
+                    raise TaskError("device_access_denied")
             prior = row(s, "SELECT * FROM agent_tasks WHERE owner=:owner AND idem=:idem", data)
             if prior:
+                if self.secure_mode and (prior.get("device_id") != device_id or prior["request_hash"] != digest):
+                    raise TaskError("idempotency_conflict")
                 if prior["request_hash"] != digest:
                     raise TaskError("idempotency_conflict")
                 return prior
-            s.execute(text("""INSERT INTO agent_sessions(thread_id,owner) VALUES (:thread_id,:owner)
-                              ON CONFLICT DO NOTHING"""), data)
-            account = row(s, "SELECT owner,frozen FROM agent_sessions WHERE thread_id=:thread_id FOR UPDATE", data)
+            if self.max_active_per_user is not None:
+                active_count = s.execute(
+                    text(f"SELECT count(*) FROM agent_tasks WHERE owner=:owner AND status NOT IN ({TERMINAL})"),
+                    data,
+                ).scalar_one()
+                if active_count >= self.max_active_per_user:
+                    raise TaskError("active_quota_exceeded")
+            if self.secure_mode:
+                s.execute(text("""INSERT INTO agent_sessions(thread_id,owner,device_id)
+                                  VALUES (:thread_id,:owner,:device_id) ON CONFLICT DO NOTHING"""), data)
+                account = row(s, "SELECT owner,frozen,device_id FROM agent_sessions WHERE thread_id=:thread_id FOR UPDATE", data)
+            else:
+                s.execute(text("""INSERT INTO agent_sessions(thread_id,owner) VALUES (:thread_id,:owner)
+                                  ON CONFLICT DO NOTHING"""), data)
+                account = row(s, "SELECT owner,frozen,device_id FROM agent_sessions WHERE thread_id=:thread_id FOR UPDATE", data)
             if account["owner"] != owner:
                 raise TaskError("not_found")
+            if not self.secure_mode and account.get("device_id") is not None:
+                raise TaskError("not_found")
+            if self.secure_mode and (account.get("device_id") is None or account.get("device_id") != device_id):
+                raise TaskError("session_device_mismatch")
             if account["frozen"]:
                 raise TaskError("thread_frozen")
             if row(s, f"SELECT id FROM agent_tasks WHERE thread_id=:thread_id AND status NOT IN ({TERMINAL})", data):
                 raise TaskError("thread_busy")
-            created = row(s, """INSERT INTO agent_tasks(id,thread_id,owner,idem,query,request_hash,status)
-                             VALUES (:id,:thread_id,:owner,:idem,:query,:digest,'QUEUED') RETURNING *""", data)
+            if self.secure_mode:
+                created = row(s, """INSERT INTO agent_tasks(id,thread_id,owner,idem,query,request_hash,status,device_id)
+                                 VALUES (:id,:thread_id,:owner,:idem,:query,:digest,'QUEUED',:device_id) RETURNING *""", data)
+            else:
+                created = row(s, """INSERT INTO agent_tasks(id,thread_id,owner,idem,query,request_hash,status)
+                                 VALUES (:id,:thread_id,:owner,:idem,:query,:digest,'QUEUED') RETURNING *""", data)
             self.append_business_event(s, created["id"], "task_created", {"status": "QUEUED"})
             return created
 
     def get(self, owner, task_id):
         with self.session() as s:
-            found = row(s, "SELECT * FROM agent_tasks WHERE id=:id AND owner=:owner",
-                        dict(id=task_id, owner=owner))
+            found = row(s, "SELECT * FROM agent_tasks WHERE id=:id AND owner=:owner AND ((device_id IS NOT NULL)=:mode)",
+                        dict(id=task_id, owner=owner, mode=self.secure_mode))
             if not found:
                 raise TaskError("not_found")
+            if self.secure_mode:
+                user = self._get_user(s, owner)
+                if not user or not user["enabled"]:
+                    raise TaskError("user_disabled")
+                if not role_allows(user["role"], "diagnose_read"):
+                    raise TaskError("role_forbidden")
+                if not found.get("device_id"):
+                    raise TaskError("device_access_denied")
+                perm = self._get_device_perm(s, owner, found["device_id"])
+                if not perm or not perm["can_read"]:
+                    raise TaskError("device_access_denied")
             return found
 
-    def request(self, owner, task_id, *, approval_id=None, decision=None):
-        data = dict(owner=owner, id=task_id, approval=approval_id, decision=decision)
-        with self.session.begin() as s:
-            task = row(s, "SELECT * FROM agent_tasks WHERE id=:id AND owner=:owner FOR UPDATE", data)
+    def get_approval(self, caller_id, task_id, approval_id):
+        with self.session() as s:
+            if self.secure_mode:
+                user = self._get_user(s, caller_id)
+                if not user or not user["enabled"]:
+                    raise TaskError("user_disabled")
+                if not role_allows(user["role"], "approve"):
+                    raise TaskError("role_forbidden")
+            task = row(s, "SELECT * FROM agent_tasks WHERE id=:id", {"id": task_id})
             if not task:
                 raise TaskError("not_found")
+            if self.secure_mode:
+                if task["owner"] == caller_id:
+                    raise TaskError("self_approval_forbidden")
+                if not task.get("device_id"):
+                    raise TaskError("session_device_mismatch")
+                perm = self._get_device_perm(s, caller_id, task["device_id"])
+                if not perm or not perm["can_approve"]:
+                    raise TaskError("device_approve_denied")
+            elif task["owner"] != caller_id or task.get("device_id") is not None:
+                raise TaskError("not_found")
+            approval = row(s, "SELECT * FROM agent_approvals WHERE id=:approval AND task_id=:id",
+                           {"approval": approval_id, "id": task_id})
+            if not approval:
+                raise TaskError("not_found")
+            summary = approval.get("summary") or {}
+            return {
+                "approval_id": approval["id"],
+                "task_id": task["id"],
+                "requester_id": task["owner"],
+                "device_id": task.get("device_id"),
+                "decision": approval["decision"],
+                "consumed": bool(approval["consumed"]),
+                "approver_id": approval.get("approver_id"),
+                "decided_at": approval["decided_at"].isoformat() if approval.get("decided_at") else None,
+                "expires_at": approval["expires_at"].isoformat() if approval.get("expires_at") else None,
+                "tools": summary.get("tools", []),
+            }
+
+    def request(self, owner, task_id, *, approval_id=None, decision=None):
+        data = dict(owner=owner, id=task_id, approval=approval_id, decision=decision,
+                    ttl=self.approval_ttl_seconds)
+        with self.session.begin() as s:
+            if approval_id is not None and self.secure_mode:
+                user = self._get_user(s, owner, for_update=True)
+                if not user or not user["enabled"]:
+                    raise TaskError("user_disabled")
+                if not role_allows(user["role"], "approve"):
+                    raise TaskError("role_forbidden")
+                task = row(s, "SELECT * FROM agent_tasks WHERE id=:id FOR UPDATE", data)
+                if not task:
+                    raise TaskError("not_found")
+                if task["owner"] == owner:
+                    raise TaskError("self_approval_forbidden")
+                if not task.get("device_id"):
+                    raise TaskError("session_device_mismatch")
+                perm = self._get_device_perm(s, owner, task["device_id"])
+                if not perm or not perm["can_approve"]:
+                    raise TaskError("device_approve_denied")
+            else:
+                if self.secure_mode:
+                    user = self._get_user(s, owner)
+                    if not user or not user["enabled"]:
+                        raise TaskError("user_disabled")
+                task = row(s, "SELECT * FROM agent_tasks WHERE id=:id AND owner=:owner AND ((device_id IS NOT NULL)=:mode) FOR UPDATE", {**data, "mode": self.secure_mode})
+                if not task:
+                    raise TaskError("not_found")
             if approval_id is not None:
                 if task["status"] != "WAITING_APPROVAL" or task["approval_id"] != approval_id:
                     raise TaskError("approval_not_pending")
                 if decision not in ("approve", "reject"):
                     raise TaskError("invalid_approval_decision")
-                if not row(s, """UPDATE agent_approvals SET decision=:decision
-                                  WHERE id=:approval AND task_id=:id AND decision IS NULL RETURNING id""", data):
-                    raise TaskError("approval_not_pending")
+                if self.secure_mode:
+                    pending = row(s, """SELECT * FROM agent_approvals
+                                        WHERE id=:approval AND task_id=:id AND decision IS NULL FOR UPDATE""", data)
+                    if not pending:
+                        raise TaskError("approval_not_pending")
+                    summary = pending.get("summary")
+                    if not isinstance(summary, dict) or not summary.get("valid", False) or summary.get("device_id") != task.get("device_id"):
+                        raise TaskError("invalid_approval_batch")
+                    updated_approval = row(s, """
+                        UPDATE agent_approvals
+                        SET decision=:decision,
+                            approver_id=:owner,
+                            decided_at=clock_timestamp(),
+                            expires_at=CASE WHEN :decision='approve'
+                                            THEN clock_timestamp() + make_interval(secs=>:ttl)
+                                            ELSE NULL END
+                        WHERE id=:approval AND task_id=:id AND decision IS NULL
+                        RETURNING id
+                    """, data)
+                    if not updated_approval:
+                        raise TaskError("approval_not_pending")
+                else:
+                    if not row(s, """UPDATE agent_approvals SET decision=:decision
+                                      WHERE id=:approval AND task_id=:id AND decision IS NULL RETURNING id""", data):
+                        raise TaskError("approval_not_pending")
                 action, status = "RESUME", "QUEUED"
             elif task["status"] == "WAITING_APPROVAL":
                 action, status = "CLOSE_APPROVAL", "QUEUED"
@@ -193,21 +385,49 @@ class Repository:
             return updated
 
     def claim(self, worker, lease):
-        with self.session.begin() as s:
-            job = row(s, """SELECT * FROM agent_tasks WHERE status='QUEUED' AND ready<=clock_timestamp()
-                            ORDER BY ready,id LIMIT 1 FOR UPDATE SKIP LOCKED""", {})
-            if not job:
-                return None
-            token = row(s, """UPDATE agent_sessions SET token=token+1 WHERE thread_id=:thread_id
-                              RETURNING token""", job)["token"]
-            data = {**job, "token": token, "trace": uuid4().hex, "worker": worker, "seconds": lease}
-            s.execute(text("""INSERT INTO agent_attempts(trace,task_id,worker,token)
-                              VALUES (:trace,:id,:worker,:token)"""), data)
-            claimed = row(s, """UPDATE agent_tasks SET worker=:worker,token=:token,trace=:trace,status='RUNNING',
-                              heartbeat=clock_timestamp(),lease=clock_timestamp()+make_interval(secs=>:seconds)
-                              WHERE id=:id RETURNING *""", data)
-            self.append_status_change(s, job, "RUNNING")
-            return claimed
+        excluded: list[str] = []
+        while True:
+            with self.session.begin() as s:
+                job = row(s, """
+                    SELECT t.* FROM agent_tasks t
+                    WHERE t.status='QUEUED' AND t.ready<=clock_timestamp()
+                      AND ((t.device_id IS NOT NULL) = :secure_mode)
+                      AND (CAST(:max_running AS integer) IS NULL OR (
+                          SELECT count(*) FROM agent_tasks r
+                          WHERE r.owner=t.owner AND r.status='RUNNING'
+                      ) < :max_running)
+                      AND (cardinality(CAST(:excluded AS text[])) = 0
+                           OR NOT (t.owner = ANY(CAST(:excluded AS text[]))))
+                    ORDER BY t.ready, t.id
+                    LIMIT 1
+                    FOR UPDATE OF t SKIP LOCKED
+                """, {
+                    "secure_mode": self.secure_mode,
+                    "max_running": self.max_running_per_user,
+                    "excluded": excluded,
+                })
+                if not job:
+                    return None
+                if self.max_running_per_user is not None:
+                    s.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:owner, 3))"),
+                              {"owner": job["owner"]})
+                    running_count = s.execute(
+                        text("SELECT count(*) FROM agent_tasks WHERE owner=:owner AND status='RUNNING'"),
+                        {"owner": job["owner"]},
+                    ).scalar_one()
+                    if running_count >= self.max_running_per_user:
+                        excluded.append(job["owner"])
+                        continue
+                token = row(s, """UPDATE agent_sessions SET token=token+1 WHERE thread_id=:thread_id
+                                  RETURNING token""", job)["token"]
+                data = {**job, "token": token, "trace": uuid4().hex, "worker": worker, "seconds": lease}
+                s.execute(text("""INSERT INTO agent_attempts(trace,task_id,worker,token)
+                                  VALUES (:trace,:id,:worker,:token)"""), data)
+                claimed = row(s, """UPDATE agent_tasks SET worker=:worker,token=:token,trace=:trace,status='RUNNING',
+                                  heartbeat=clock_timestamp(),lease=clock_timestamp()+make_interval(secs=>:seconds)
+                                  WHERE id=:id RETURNING *""", data)
+                self.append_status_change(s, job, "RUNNING")
+                return claimed
 
     def guard(self, session, job):
         found = row(session, f"SELECT * FROM agent_tasks WHERE {FENCE} FOR UPDATE", job)
@@ -229,8 +449,8 @@ class Repository:
 
     def expire(self):
         with self.session.begin() as s:
-            job = row(s, """SELECT * FROM agent_tasks WHERE status='RUNNING' AND lease<=clock_timestamp()
-                            ORDER BY lease LIMIT 1 FOR UPDATE SKIP LOCKED""", {})
+            job = row(s, """SELECT * FROM agent_tasks WHERE status='RUNNING' AND lease<=clock_timestamp() AND ((device_id IS NOT NULL)=:mode)
+                            ORDER BY lease LIMIT 1 FOR UPDATE SKIP LOCKED""", {"mode": self.secure_mode})
             if not job:
                 return
             # A fresh READ COMMITTED snapshot after acquiring the task lock is
@@ -282,22 +502,46 @@ class Repository:
             raise ValueError("invalid event batch size")
         # One MVCC snapshot sees both the final event and its terminal status.
         with self.session() as s:
-            result = s.execute(text("""
-                SELECT t.status, CASE WHEN :validate THEN COALESCE((
-                    SELECT max(event_id) FROM agent_events WHERE task_id=t.id
-                ), 0) END AS latest, e.event_id, e.task_id, e.trace_id, e.sequence,
-                e.kind, e.data, e.created_at
-                FROM agent_tasks t
-                LEFT JOIN LATERAL (
-                    SELECT * FROM agent_events WHERE task_id=t.id AND event_id>:after
-                    ORDER BY event_id LIMIT :limit
-                ) e ON true
-                WHERE t.id=:id AND t.owner=:owner
-                ORDER BY e.event_id
-            """), {"owner": owner, "id": task_id, "after": after, "limit": limit,
-                  "validate": validate}).mappings().all()
+            if self.secure_mode:
+                result = s.execute(text("""
+                    SELECT t.status, t.device_id, u.enabled AS user_enabled, u.role AS user_role, p.can_read AS device_can_read,
+                    CASE WHEN :validate THEN COALESCE((
+                        SELECT max(event_id) FROM agent_events WHERE task_id=t.id
+                    ), 0) END AS latest, e.event_id, e.task_id, e.trace_id, e.sequence,
+                    e.kind, e.data, e.created_at
+                    FROM agent_tasks t
+                    LEFT JOIN agent_users u ON u.id = t.owner
+                    LEFT JOIN agent_device_permissions p ON p.user_id = t.owner AND p.device_id = t.device_id
+                    LEFT JOIN LATERAL (
+                        SELECT * FROM agent_events WHERE task_id=t.id AND event_id>:after
+                        ORDER BY event_id LIMIT :limit
+                    ) e ON true
+                    WHERE t.id=:id AND t.owner=:owner
+                    ORDER BY e.event_id
+                """), {"owner": owner, "id": task_id, "after": after, "limit": limit,
+                      "validate": validate}).mappings().all()
+            else:
+                result = s.execute(text("""
+                    SELECT t.status, CASE WHEN :validate THEN COALESCE((
+                        SELECT max(event_id) FROM agent_events WHERE task_id=t.id
+                    ), 0) END AS latest, e.event_id, e.task_id, e.trace_id, e.sequence,
+                    e.kind, e.data, e.created_at
+                    FROM agent_tasks t
+                    LEFT JOIN LATERAL (
+                        SELECT * FROM agent_events WHERE task_id=t.id AND event_id>:after
+                        ORDER BY event_id LIMIT :limit
+                    ) e ON true
+                    WHERE t.id=:id AND t.owner=:owner AND t.device_id IS NULL
+                    ORDER BY e.event_id
+                """), {"owner": owner, "id": task_id, "after": after, "limit": limit,
+                      "validate": validate}).mappings().all()
         if not result:
             raise TaskError("not_found")
+        if self.secure_mode:
+            first = result[0]
+            if (not first["user_enabled"] or not role_allows(first["user_role"], "diagnose_read")
+                    or not first["device_id"] or not first["device_can_read"]):
+                raise TaskError("access_revoked")
         if validate and after > result[0]["latest"]:
             raise TaskError("invalid_event_cursor")
         fields = ("event_id", "task_id", "trace_id", "sequence", "kind", "data", "created_at")

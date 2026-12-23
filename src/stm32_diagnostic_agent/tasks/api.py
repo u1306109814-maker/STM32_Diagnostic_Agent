@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import hmac
 import os
+import time
 from functools import partial
 from typing import Annotated, Literal
 
@@ -25,6 +26,7 @@ from stm32_diagnostic_agent.workflow import build_agent_workflow
 class Submit(BaseModel):
     model_config = ConfigDict(extra="forbid")
     thread_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
+    device_id: str | None = None
     query: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16000)]
 
     @field_validator("query")
@@ -52,11 +54,19 @@ class TaskService:
                 "approval_id": task["approval_id"] if task["status"] == "WAITING_APPROVAL" else None}
 
 
-def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()):
+def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset(), redis_url=None, test_write_tools=frozenset()):
+    secure = redis_url is not None
+    if secure and not redis_url:
+        raise ValueError("Redis URL required")
     @asynccontextmanager
     async def lifespan(app):
-        repo = Repository(dsn)
-        runtime = Runtime(repo, dsn, workflow_factory, side_effect_tools=side_effect_tools)
+        repo = Repository(dsn, secure_mode=secure)
+        limiter = None
+        if secure:
+            from stm32_diagnostic_agent.tasks.rate_limit import FixedWindowRateLimiter
+            limiter = FixedWindowRateLimiter(redis_url)
+        app.state.limiter = limiter
+        runtime = Runtime(repo, dsn, workflow_factory, side_effect_tools=side_effect_tools, test_write_tools=test_write_tools)
         app.state.tasks = TaskService(repo)
         read_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-sse-query")
         app.state.event_pool = read_pool
@@ -69,6 +79,8 @@ def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()
                 runtime.close()
                 read_pool.shutdown()
                 repo.engine.dispose()
+                if limiter is not None:
+                    limiter.close()
 
             close = asyncio.create_task(asyncio.to_thread(shutdown))
             cancelled = None
@@ -83,40 +95,67 @@ def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()
 
     app = FastAPI(lifespan=lifespan)
 
+    def caller(identity):
+        if not secure:
+            return identity
+        if time.time() >= identity.expires_at:
+            raise HTTPException(401, "invalid_token")
+        return identity.user_id
+
     def call(method, *args, **kwargs):
         service = app.state.tasks
         try:
-            return service.project(getattr(service.repo, method)(*args, **kwargs))
+            result = getattr(service.repo, method)(*args, **kwargs)
+            return result if method == "get_approval" else service.project(result)
         except TaskError as error:
-            raise HTTPException(404 if str(error) == "not_found" else 409, str(error)) from None
+            code = str(error)
+            status = 404 if code == "not_found" else 403 if any(x in code for x in ("denied", "disabled", "forbidden", "revoked")) else 409
+            raise HTTPException(status, code) from None
         except SQLAlchemyError:
             raise HTTPException(503, "task_storage_unavailable") from None
 
     @app.post("/tasks", status_code=202)
-    def submit(body: Submit, owner: Annotated[str, Depends(identity)],
+    def submit(body: Submit, owner: Annotated[object, Depends(identity)],
                key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=200)]):
-        return call("submit", owner, body.thread_id, key, body.query)
+        user = caller(owner)
+        if secure:
+            from stm32_diagnostic_agent.tasks.rate_limit import RateLimiterUnavailable
+            try:
+                quota = app.state.limiter.check(user)
+            except RateLimiterUnavailable:
+                raise HTTPException(503, "rate_limiter_unavailable") from None
+            if not quota.allowed:
+                raise HTTPException(429, "rate_limited", headers={"Retry-After": str(quota.retry_after)})
+        elif body.device_id is not None:
+            raise HTTPException(422, "device_requires_secure_mode")
+        return call("submit", user, body.thread_id, key, body.query, device_id=body.device_id)
 
     @app.get("/tasks/{task_id}")
-    def get(task_id: str, owner: Annotated[str, Depends(identity)]):
-        return call("get", owner, task_id)
+    def get(task_id: str, owner: Annotated[object, Depends(identity)]):
+        return call("get", caller(owner), task_id)
 
     @app.post("/tasks/{task_id}/cancel", status_code=202)
-    def cancel(task_id: str, owner: Annotated[str, Depends(identity)]):
-        return call("request", owner, task_id)
+    def cancel(task_id: str, owner: Annotated[object, Depends(identity)]):
+        return call("request", caller(owner), task_id)
 
     @app.post("/tasks/{task_id}/approvals/{approval_id}", status_code=202)
-    def decide(task_id: str, approval_id: str, body: Decision, owner: Annotated[str, Depends(identity)]):
-        return call("request", owner, task_id, approval_id=approval_id, decision=body.decision)
+    def decide(task_id: str, approval_id: str, body: Decision, owner: Annotated[object, Depends(identity)]):
+        return call("request", caller(owner), task_id, approval_id=approval_id, decision=body.decision)
 
-    async def read_events(owner, task_id, cursor, *, validate=False):
+    @app.get("/tasks/{task_id}/approvals/{approval_id}")
+    def approval(task_id: str, approval_id: str, owner: Annotated[object, Depends(identity)]):
+        return call("get_approval", caller(owner), task_id, approval_id)
+
+    async def read_events(owner, task_id, cursor, *, validate=False, access_only=False):
         loop = asyncio.get_running_loop()
         slots = app.state.event_slots
         await slots.acquire()
         try:
-            query = loop.run_in_executor(app.state.event_pool, partial(
-                app.state.tasks.repo.read_events, owner, task_id, cursor, validate=validate,
-            ))
+            repo = app.state.tasks.repo
+            operation = partial(repo.get, owner, task_id) if access_only else partial(
+                repo.read_events, owner, task_id, cursor, validate=validate,
+            )
+            query = loop.run_in_executor(app.state.event_pool, operation)
         except BaseException:
             slots.release()
             raise
@@ -125,15 +164,18 @@ def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()
         return await asyncio.shield(query)
 
     @app.get("/tasks/{task_id}/events")
-    async def events(task_id: str, owner: Annotated[str, Depends(identity)],
+    async def events(task_id: str, owner: Annotated[object, Depends(identity)],
                      after: str | None = None,
                      last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None):
+        user = caller(owner)
         try:
             cursor = parse_cursor(last_event_id, after)
-            status, batch = await read_events(owner, task_id, cursor, validate=True)
+            status, batch = await read_events(user, task_id, cursor, validate=True)
         except ValueError as error:
             if isinstance(error, TaskError) and str(error) == "not_found":
                 raise HTTPException(404, "not_found") from None
+            if isinstance(error, TaskError) and str(error) == "access_revoked":
+                raise HTTPException(403, "access_revoked") from None
             raise HTTPException(400, "invalid_event_cursor") from None
         except SQLAlchemyError:
             raise HTTPException(503, "task_storage_unavailable") from None
@@ -146,7 +188,16 @@ def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()
             last_sent = loop.time()
             yield RETRY
             while True:
+                if secure and time.time() >= owner.expires_at:
+                    return
                 for item in items:
+                    if secure:
+                        try:
+                            await read_events(user, task_id, position, access_only=True)
+                        except (SQLAlchemyError, TaskError):
+                            return
+                        if time.time() >= owner.expires_at:
+                            return
                     yield encode_event(item)
                     position = item["event_id"]
                     last_sent = loop.time()
@@ -158,7 +209,7 @@ def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()
                         last_sent = loop.time()
                     await asyncio.sleep(1)
                 try:
-                    current, items = await read_events(owner, task_id, position)
+                    current, items = await read_events(user, task_id, position)
                 except (SQLAlchemyError, TaskError):
                     # The client can reconnect at its last successfully delivered ID.
                     return
@@ -168,6 +219,15 @@ def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()
         })
 
     return app
+
+
+def create_secure_app():
+    """JWT-backed multi-user service."""
+    from stm32_diagnostic_agent.tasks.auth import JWTSettings, build_jwt_dependency
+
+    identity = build_jwt_dependency(JWTSettings.from_env())
+    return create_app(os.environ["STM32_TASK_DSN"], identity, _workflow_factory,
+                      redis_url=os.environ["STM32_TASK_REDIS_URL"])
 
 
 def create_local_app():
@@ -181,18 +241,19 @@ def create_local_app():
             raise HTTPException(401, "unauthorized")
         return "local-diagnostic-user"
 
-    def workflow(saver):
-        mcp_config = None
-        name = "read_voltage"
-        if os.getenv("STM32_TASK_MCP") == "stdio":
-            from stm32_diagnostic_agent.mcp_client import StdioConfig
+    return create_app(os.environ["STM32_TASK_DSN"], identity, _workflow_factory)
 
-            mcp_config = StdioConfig()
-            name = "mcp_device__read_voltage"
-        return build_agent_workflow(
-            LLMClient(load_settings()), create_tool_registry(), checkpointer=saver,
-            approval_tools=frozenset({name}), execution_settings=load_execution_settings(),
-            skills_enabled=os.getenv("STM32_TASK_SKILLS") == "1", mcp_config=mcp_config,
-        )
 
-    return create_app(os.environ["STM32_TASK_DSN"], identity, workflow)
+def _workflow_factory(saver):
+    mcp_config = None
+    name = "read_voltage"
+    if os.getenv("STM32_TASK_MCP") == "stdio":
+        from stm32_diagnostic_agent.mcp_client import StdioConfig
+
+        mcp_config = StdioConfig()
+        name = "mcp_device__read_voltage"
+    return build_agent_workflow(
+        LLMClient(load_settings()), create_tool_registry(), checkpointer=saver,
+        approval_tools=frozenset({name}), execution_settings=load_execution_settings(),
+        skills_enabled=os.getenv("STM32_TASK_SKILLS") == "1", mcp_config=mcp_config,
+    )

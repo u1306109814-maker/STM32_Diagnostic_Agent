@@ -39,6 +39,8 @@ server = [
     "langgraph-checkpoint-postgres>=3.3,<3.4",
     "fastapi>=0.115,<1",
     "uvicorn>=0.34,<1",
+    "PyJWT>=2.10,<3",
+    "redis>=5,<8",
 ]
 
 [tool.setuptools.packages.find]

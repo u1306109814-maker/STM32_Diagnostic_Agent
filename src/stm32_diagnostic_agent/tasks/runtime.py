@@ -20,7 +20,10 @@ from stm32_diagnostic_agent.service import AgentService, ExecutionContext
 from stm32_diagnostic_agent.tasks.checkpoints import open_saver
 from stm32_diagnostic_agent.tasks.database import OwnershipLost, row
 from stm32_diagnostic_agent.tasks.events import project_progress
-from stm32_diagnostic_agent.workflow.approval import verify_pending
+from stm32_diagnostic_agent.tasks.policy import (
+    authorize_user_for_tool, role_allows, sanitize_approval_args, validate_tool_call,
+)
+from stm32_diagnostic_agent.workflow.approval import pending_calls, verify_pending
 from stm32_diagnostic_agent.workflow.checkpoint import require_closed_thread
 
 logger = logging.getLogger(__name__)
@@ -31,9 +34,14 @@ class CancelledBeforeStart(Exception):
     """No invocation or approval consumption has begun."""
 
 
+def call_fingerprint(call):
+    return sha256(json.dumps([call["id"], call["name"], call["args"]], sort_keys=True).encode()).hexdigest()
+
+
 class Control:
-    def __init__(self, repo, job):
+    def __init__(self, repo, job, *, test_write_tools=frozenset()):
         self.repo, self.job = repo, job
+        self.test_write_tools = test_write_tools
         self.stop = Event()
         self.metadata = {"business_task_id": job["id"], "attempt_trace_id": job["trace"],
                          "execution_token": job["token"]}
@@ -71,6 +79,23 @@ class Control:
     def tool(self, request, execute):
         self.check()
         call = request.tool_call
+        decision = None
+        if self.repo.secure_mode:
+            decision = validate_tool_call(
+                call["name"],
+                call["args"],
+                task_device_id=self.job.get("device_id"),
+                test_write_tools=self.test_write_tools,
+                device_path=self.repo.device_path,
+            )
+            if not decision.allowed:
+                request.runtime.context.tool_call_count += 1
+                return ToolMessage(
+                    content=json.dumps({"status": "error", "code": decision.code, "fatal": True}, ensure_ascii=False),
+                    name=call["name"],
+                    tool_call_id=call["id"],
+                    status="error",
+                )
         # The model's call ID belongs to a persisted assistant message. Keep the
         # operation stable across resumes and bind it to the authorized arguments.
         payload = [self.job["id"], call["id"], call["name"], call["args"]]
@@ -82,6 +107,41 @@ class Control:
                 task = self.repo.guard(s, self.job)
                 if task["cancel"]:
                     raise ExecutionStopped()
+                if self.repo.secure_mode:
+                    sess = row(s, "SELECT owner, device_id FROM agent_sessions WHERE thread_id=:thread_id", task)
+                    if (not task.get("device_id") or not sess or sess["owner"] != task["owner"]
+                            or sess.get("device_id") != task["device_id"]):
+                        raise ExecutionStopped()
+                    user = self.repo._get_user(s, task["owner"])
+                    perm = self.repo._get_device_perm(s, task["owner"], decision.device_id)
+                    allowed, err_code = authorize_user_for_tool(user, perm, decision)
+                    if allowed and (decision.required_permission == "write" or task["approval_id"]):
+                        approval = row(s, """SELECT * FROM agent_approvals
+                                            WHERE id=:approval_id AND task_id=:id
+                                            AND consumed=1 AND decision='approve'
+                                            """, task)
+                        reviewer = self.repo._get_user(s, approval["approver_id"]) if approval else None
+                        grant = self.repo._get_device_perm(s, approval["approver_id"], task["device_id"]) if approval else None
+                        bound = bool(approval and call_fingerprint(call) in
+                                     ((approval["summary"] or {}).get("call_fingerprints") or []))
+                        unexpired = bound and s.execute(
+                            text("SELECT CAST(:exp AS timestamptz) > clock_timestamp()"),
+                            {"exp": approval["expires_at"]},
+                        ).scalar_one()
+                        reviewer_allowed = (unexpired and approval["approver_id"] != task["owner"]
+                                            and reviewer and reviewer["enabled"]
+                                            and role_allows(reviewer["role"], "approve")
+                                            and grant and grant["can_approve"])
+                        if (bound or decision.required_permission == "write") and not reviewer_allowed:
+                            allowed, err_code = False, "approval_required"
+                    if not allowed:
+                        request.runtime.context.tool_call_count += 1
+                        return ToolMessage(
+                            content=json.dumps({"status": "error", "code": err_code, "fatal": True}, ensure_ascii=False),
+                            name=call["name"],
+                            tool_call_id=call["id"],
+                            status="error",
+                        )
                 previous = row(s, "SELECT status,result FROM agent_tool_executions WHERE id=:op", data)
                 if previous:
                     if previous["status"] == "RECORDED":
@@ -92,6 +152,18 @@ class Control:
                 request.runtime.context.tool_call_count += 1
             self.check()
             reply = execute(request)
+            if self.repo.secure_mode and decision and decision.category == "local_device_lookup":
+                try:
+                    parsed_reply = json.loads(reply.content) if isinstance(reply.content, str) else {}
+                except (ValueError, TypeError):
+                    parsed_reply = {}
+                if isinstance(parsed_reply, dict) and parsed_reply.get("device_id") not in (None, decision.device_id):
+                    reply = ToolMessage(
+                        content=json.dumps({"status": "error", "code": "device_scope_violation", "fatal": True}, ensure_ascii=False),
+                        name=call["name"],
+                        tool_call_id=call["id"],
+                        status="error",
+                    )
             # Errors can mean lost acknowledgements. No tool-name heuristic
             # is used to infer that a failed response had no effect.
             status = "RECORDED" if reply.status == "success" else "UNKNOWN"
@@ -111,12 +183,13 @@ class Control:
 
 class Runtime:
     def __init__(self, repo, dsn, workflow_factory, *, slots=2, poll=0.25, lease=30, heartbeat=5,
-                 side_effect_tools=frozenset()):
+                 side_effect_tools=frozenset(), test_write_tools=frozenset()):
         if slots < 1 or not 0 < poll <= heartbeat < lease:
             raise ValueError("invalid Runtime capacity or lease")
         self.repo, self.dsn, self.workflow_factory = repo, dsn, workflow_factory
         self.slots, self.poll, self.lease, self.heartbeat = slots, poll, lease, heartbeat
         self.side_effect_tools = side_effect_tools
+        self.test_write_tools = test_write_tools
         self.worker = uuid4().hex
         self.shutdown = Event()
         self.thread = Thread(target=self._dispatch, name="agent-dispatch")
@@ -157,7 +230,7 @@ class Runtime:
                             job = self.repo.claim(self.worker, self.lease)
                             if not job:
                                 break
-                            control = Control(self.repo, job)
+                            control = Control(self.repo, job, test_write_tools=self.test_write_tools)
                             control.side_effect_tools = self.side_effect_tools
                             active[pool.submit(self._execute, control)] = control, monotonic()
                     except Exception:
@@ -191,7 +264,9 @@ class Runtime:
                     if output.status == "pending_approval":
                         self._verify_snapshot(job, snapshot)
                         verify_pending(snapshot, workflow.approval_signature)
-                        return ("WAITING_APPROVAL", asdict(output), snapshot.config["configurable"]["checkpoint_id"])
+                        summary = self._build_approval_summary(job, snapshot)
+                        return ("WAITING_APPROVAL", asdict(output),
+                                (snapshot.config["configurable"]["checkpoint_id"], summary))
                     if output.status in SUCCESS or output.status == "rejected":
                         self._verify_snapshot(job, snapshot)
                         require_closed_thread(snapshot)
@@ -224,11 +299,81 @@ class Runtime:
         ):
             raise OwnershipLost()
 
+    def _build_approval_summary(self, job, snapshot):
+        calls = pending_calls(snapshot.values)
+        tools = []
+        valid = bool(calls)
+        for call in calls:
+            decision = validate_tool_call(
+                call["name"],
+                call["args"],
+                task_device_id=job.get("device_id"),
+                test_write_tools=self.test_write_tools,
+                device_path=self.repo.device_path,
+            )
+            if not decision.allowed:
+                valid = False
+            tools.append({
+                "name": call["name"] if decision.category is not None else "unknown",
+                "tool_call_id": call["id"],
+                "device_id": decision.device_id,
+                "arguments": sanitize_approval_args(call["name"], call["args"], decision.device_id),
+            })
+        return {"valid": valid, "device_id": job.get("device_id"), "tools": tools,
+                "call_fingerprints": [call_fingerprint(call) for call in calls]}
+
+    def _approval_resume_authorized(self, session, task, approval, snapshot) -> bool:
+        if not task.get("device_id"):
+            return False
+        sess = row(session, "SELECT owner, device_id FROM agent_sessions WHERE thread_id=:thread_id", task)
+        if not sess or sess["owner"] != task["owner"] or sess.get("device_id") != task["device_id"]:
+            return False
+        approver_id = approval.get("approver_id")
+        if not approver_id or approver_id == task["owner"]:
+            return False
+        if not approval.get("expires_at"):
+            return False
+        not_expired = session.execute(
+            text("SELECT CAST(:exp AS timestamptz) > clock_timestamp()"),
+            {"exp": approval["expires_at"]},
+        ).scalar_one()
+        if not not_expired:
+            return False
+        approver = self.repo._get_user(session, approver_id)
+        approver_perm = self.repo._get_device_perm(session, approver_id, task["device_id"])
+        if (not approver or not approver["enabled"]
+                or not role_allows(approver["role"], "approve")
+                or not approver_perm or not approver_perm["can_approve"]):
+            return False
+        summary = approval.get("summary")
+        if not isinstance(summary, dict) or not summary.get("valid") or summary != self._build_approval_summary(task, snapshot):
+            return False
+        requester = self.repo._get_user(session, task["owner"])
+        for call in pending_calls(snapshot.values):
+            decision = validate_tool_call(
+                call["name"],
+                call["args"],
+                task_device_id=task["device_id"],
+                test_write_tools=self.test_write_tools,
+                device_path=self.repo.device_path,
+            )
+            perm = self.repo._get_device_perm(session, task["owner"], decision.device_id)
+            allowed, _ = authorize_user_for_tool(requester, perm, decision)
+            if not allowed:
+                return False
+        return True
+
     def _mark_started(self, job, workflow, config):
         with self.repo.session.begin() as s:
             task = self.repo.guard(s, job)
             if task["cancel"] and job["action"] != "CLOSE_APPROVAL":
                 raise CancelledBeforeStart()
+            if self.repo.secure_mode:
+                if not task.get("device_id"):
+                    raise OwnershipLost()
+                sess = row(s, "SELECT owner, device_id FROM agent_sessions WHERE thread_id=:thread_id", task)
+                if not sess or sess["owner"] != task["owner"] or sess.get("device_id") != task["device_id"]:
+                    raise OwnershipLost()
             decision = None
             if job["action"] != "INVOKE":
                 approval = row(s, "SELECT * FROM agent_approvals WHERE id=:approval_id AND task_id=:id", job)
@@ -242,6 +387,10 @@ class Runtime:
                 decision = "reject" if job["action"] == "CLOSE_APPROVAL" else approval["decision"]
                 if decision not in ("approve", "reject"):
                     raise OwnershipLost()
+                if self.repo.secure_mode and decision == "approve":
+                    if not self._approval_resume_authorized(s, task, approval, snapshot):
+                        # Preserve the historical approve decision; close the batch safely as reject.
+                        decision = "reject"
                 s.execute(text("UPDATE agent_approvals SET consumed=1 WHERE id=:approval_id"), job)
             s.execute(text("UPDATE agent_attempts SET phase='STARTED' WHERE trace=:trace"), job)
             return decision
@@ -259,9 +408,11 @@ class Runtime:
             approval_id = None
             if status == "WAITING_APPROVAL":
                 approval_id = result["approval_id"]
-                s.execute(text("""INSERT INTO agent_approvals(id,task_id,checkpoint_id)
-                                  VALUES (:approval,:id,:checkpoint)"""),
-                          {**job, "approval": approval_id, "checkpoint": checkpoint})
+                checkpoint_id, summary = checkpoint
+                s.execute(text("""INSERT INTO agent_approvals(id,task_id,checkpoint_id,summary)
+                                  VALUES (:approval,:id,:checkpoint,CAST(:summary AS jsonb))"""),
+                          {**job, "approval": approval_id, "checkpoint": checkpoint_id,
+                           "summary": json.dumps(summary)})
                 if task["cancel"]:
                     status = "REQUEUE_CLOSE"
             elif task["cancel"] and status in {"SUCCEEDED", "FAILED", "CANCELLED"}:
@@ -294,7 +445,9 @@ class Runtime:
         """Recover verified final or approval snapshots, never run graph nodes here."""
         with self.repo.session.begin() as s:
             job = row(s, """SELECT * FROM agent_tasks WHERE status='NEEDS_REVIEW' AND error='lease_expired'
-                            AND ready<=clock_timestamp() ORDER BY ready LIMIT 1 FOR UPDATE SKIP LOCKED""", {})
+                            AND ((device_id IS NOT NULL)=:mode)
+                            AND ready<=clock_timestamp() ORDER BY ready LIMIT 1 FOR UPDATE SKIP LOCKED""",
+                      {"mode": self.repo.secure_mode})
             if not job:
                 return
             if row(s, """SELECT id FROM agent_tool_executions WHERE task_id=:id AND status='UNKNOWN'
@@ -316,10 +469,12 @@ class Runtime:
                             and state.get("approval_id") != job["approval_id"]):
                         verify_pending(snapshot, workflow.approval_signature)
                         approval_id = state["approval_id"]
-                        s.execute(text("""INSERT INTO agent_approvals(id,task_id,checkpoint_id)
-                                          VALUES (:approval,:id,:checkpoint)"""),
+                        summary = self._build_approval_summary(job, snapshot)
+                        s.execute(text("""INSERT INTO agent_approvals(id,task_id,checkpoint_id,summary)
+                                          VALUES (:approval,:id,:checkpoint,CAST(:summary AS jsonb))"""),
                                   {**job, "approval": approval_id,
-                                   "checkpoint": snapshot.config["configurable"]["checkpoint_id"]})
+                                   "checkpoint": snapshot.config["configurable"]["checkpoint_id"],
+                                   "summary": json.dumps(summary)})
                         s.execute(text("""UPDATE agent_tasks SET status='WAITING_APPROVAL',
                                           approval_id=:approval,error=NULL WHERE id=:id"""),
                                   {**job, "approval": approval_id})
