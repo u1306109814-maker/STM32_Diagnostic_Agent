@@ -17,6 +17,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command, RetryPolicy, StateSnapshot
 from langsmith import tracing_context
 
+from stm32_diagnostic_agent.memory import MemoryAccess
 from stm32_diagnostic_agent.config import ExecutionSettings
 from stm32_diagnostic_agent.exceptions import BudgetExceeded, LLMError
 from stm32_diagnostic_agent.execution import Execution, execution_control, execution_scope
@@ -65,6 +66,7 @@ class AgentRun:
     mcp_tools: list[BaseTool] = field(default_factory=list)
     mcp_manifest: dict | None = None
     skills: SkillsRun | None = None
+    memory_access: MemoryAccess | None = None
 
     def bind_mcp_tools(self, tools: list[BaseTool]) -> None:
         """保留运行时工具，审批只持久化名称与模型及结果契约的摘要。"""
@@ -205,6 +207,7 @@ class AgentWorkflow:
         self, task: AgentInput, config: RunnableConfig | None = None, *,
         progress: Callable[[dict], None] | None = None, trace_local: bool = False,
         trace_langsmith: bool = False, trace_directory: Path = Path("logs/traces"),
+        memory_access: MemoryAccess | None = None,
     ) -> AgentWorkflowState:
         """执行一张图，仅在需要进度时消费原生 stream。"""
         if self.graph.checkpointer is not None:
@@ -222,12 +225,13 @@ class AgentWorkflow:
                 require_closed_thread(self.get_state(config))
             return self._run(task, config, task_id=str(uuid4()) if self.approval_signature else None,
                              progress=progress, trace_local=trace_local, trace_langsmith=trace_langsmith,
-                             trace_directory=trace_directory)
+                             trace_directory=trace_directory, memory_access=memory_access)
 
     def resume(
         self, config: RunnableConfig, approval_id: str, decision: Decision, *,
         progress: Callable[[dict], None] | None = None, trace_local: bool = False,
         trace_langsmith: bool = False, trace_directory: Path = Path("logs/traces"),
+        memory_access: MemoryAccess | None = None,
     ) -> AgentWorkflowState:
         """校验当前线程的待审批检查点并发送原生 Command，无需原问题。"""
         if not self.approval_signature:
@@ -242,12 +246,13 @@ class AgentWorkflow:
                              task_id=snapshot.values["task_id"], previous=snapshot.values, budget=budget,
                              use_mcp=decision == "approve",
                              progress=progress, trace_local=trace_local, trace_langsmith=trace_langsmith,
-                             trace_directory=trace_directory)
+                             trace_directory=trace_directory, memory_access=memory_access)
 
     def _run(
         self, task: AgentInput | Command, config: RunnableConfig | None, *, task_id: str | None,
         progress: Callable[[dict], None] | None, trace_local: bool, trace_langsmith: bool, trace_directory: Path,
         previous: AgentWorkflowState | None = None, budget: ApprovalBudget | None = None, use_mcp: bool = True,
+        memory_access: MemoryAccess | None = None,
     ) -> AgentWorkflowState:
         """运行一个任务片段，为中断和恢复各自创建独立的追踪对象。"""
         metadata = {}
@@ -266,7 +271,7 @@ class AgentWorkflow:
             observer.request_retry(event.service, event.attempt, event.kind, event.delay)
 
         run = AgentRun(Execution(self.settings, clock=self.clock, wall_time=self.wall_clock,
-                                 retry_llm=False, on_retry=on_retry), observer, task_id=task_id)
+                                 retry_llm=False, on_retry=on_retry), observer, task_id=task_id, memory_access=memory_access)
         control = execution_control.get()
         if control is not None:
             run.execution.control = control

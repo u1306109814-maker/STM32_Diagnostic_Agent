@@ -2,7 +2,7 @@
 """Minimal HTTP host. The mounting application supplies a trusted identity."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 import hmac
 import os
 import time
@@ -60,43 +60,50 @@ class TaskService:
 logger = logging.getLogger(__name__)
 
 
-def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset(), redis_url=None, test_write_tools=frozenset()):
+def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset(), redis_url=None, test_write_tools=frozenset(), memory_enabled=False):
     secure = redis_url is not None
     if secure and not redis_url:
         raise ValueError("Redis URL required")
     @asynccontextmanager
     async def lifespan(app):
         repo = Repository(dsn, secure_mode=secure)
-        limiter = None
-        if secure:
-            from stm32_diagnostic_agent.tasks.rate_limit import FixedWindowRateLimiter
-            try:
-                limiter = FixedWindowRateLimiter(redis_url)
-            except Exception:
-                repo.engine.dispose()
-                raise
-        app.state.limiter = limiter
-        runtime = Runtime(repo, dsn, workflow_factory, side_effect_tools=side_effect_tools, test_write_tools=test_write_tools)
-        app.state.tasks = TaskService(repo)
-        read_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-sse-query")
-        app.state.event_pool = read_pool
-        app.state.event_slots = asyncio.Semaphore(2)
-        app.state.runtime = runtime
+        limiter = runtime = read_pool = None
+        resources = ExitStack()
+        resources.callback(repo.engine.dispose)
         try:
+            if secure:
+                from stm32_diagnostic_agent.tasks.rate_limit import FixedWindowRateLimiter
+                limiter = FixedWindowRateLimiter(redis_url)
+                resources.callback(limiter.close)
+            app.state.limiter = limiter
+            store = None
+            if memory_enabled:
+                if not secure:
+                    raise ValueError("memory requires the secure task service")
+                from stm32_diagnostic_agent.tasks.memory_store import open_memory_store
+                store = resources.enter_context(open_memory_store(dsn))
+            app.state.memory_store = store
+            factory = (lambda saver: workflow_factory(saver, store=store)) if store is not None else workflow_factory
+            runtime = Runtime(repo, dsn, factory, side_effect_tools=side_effect_tools, test_write_tools=test_write_tools)
+            app.state.tasks = TaskService(repo)
+            read_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-sse-query")
+            resources.callback(read_pool.shutdown)
+            app.state.event_pool = read_pool
+            app.state.event_slots = asyncio.Semaphore(2)
+            app.state.runtime = runtime
             runtime.start()
             logger.info("worker_started worker_id=%s slots=%s", runtime.worker, runtime.slots)
             yield
         finally:
             def shutdown():
                 try:
-                    if runtime.thread.ident is not None:
+                    if runtime is not None and runtime.thread.ident is not None:
                         runtime.close()
                 finally:
-                    read_pool.shutdown()
-                    repo.engine.dispose()
-                    if limiter is not None:
-                        limiter.close()
-                    logger.info("worker_closed worker_id=%s", runtime.worker)
+                    resources.close()
+                    app.state.memory_store = None
+                    if runtime is not None:
+                        logger.info("worker_closed worker_id=%s", runtime.worker)
 
             close = asyncio.create_task(asyncio.to_thread(shutdown))
             cancelled = None
@@ -293,7 +300,7 @@ def create_secure_app():
 
     identity = build_jwt_dependency(JWTSettings.from_env())
     return create_app(os.environ["STM32_TASK_DSN"], identity, _workflow_factory,
-                      redis_url=os.environ["STM32_TASK_REDIS_URL"])
+                      redis_url=os.environ["STM32_TASK_REDIS_URL"], memory_enabled=os.getenv("STM32_TASK_MEMORY") == "1")
 
 
 def create_local_app():
@@ -310,7 +317,7 @@ def create_local_app():
     return create_app(os.environ["STM32_TASK_DSN"], identity, _workflow_factory)
 
 
-def _workflow_factory(saver):
+def _workflow_factory(saver, *, store=None):
     mcp_config = None
     name = "read_voltage"
     if os.getenv("STM32_TASK_MCP") == "stdio":
@@ -319,7 +326,7 @@ def _workflow_factory(saver):
         mcp_config = StdioConfig()
         name = "mcp_device__read_voltage"
     return build_agent_workflow(
-        LLMClient(load_settings()), create_tool_registry(), checkpointer=saver,
+        LLMClient(load_settings()), create_tool_registry(), checkpointer=saver, store=store,
         approval_tools=frozenset({name}), execution_settings=load_execution_settings(),
         skills_enabled=os.getenv("STM32_TASK_SKILLS") == "1", mcp_config=mcp_config,
     )

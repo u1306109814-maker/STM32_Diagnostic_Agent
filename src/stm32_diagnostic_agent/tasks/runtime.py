@@ -270,7 +270,7 @@ class Runtime:
 
     def _execute(self, control):
         job = control.job
-        context = ExecutionContext(job["owner"], job["id"], job["thread_id"], job["trace"])
+        context = ExecutionContext(job["owner"], job["id"], job["thread_id"], job["trace"], job.get("device_id"))
         config = {"configurable": {"thread_id": job["thread_id"]}}
         try:
             with open_saver(self.dsn, job) as saver:
@@ -279,7 +279,14 @@ class Runtime:
                 if not lock[0]:
                     return ("REQUEUE", None, None)
                 workflow = self.workflow_factory(saver)
-                service = AgentService(workflow, owner_of=lambda _: job["owner"])
+                def authorize_memory(bound):
+                    if not self.repo.secure_mode or not bound.device_id:
+                        return False
+                    task = self.repo.get(bound.user_id, bound.task_id)
+                    return task["thread_id"] == bound.thread_id and task["device_id"] == bound.device_id
+
+                service = AgentService(workflow, owner_of=lambda _: job["owner"],
+                                       memory_authorizer=authorize_memory)
                 decision = self._mark_started(job, workflow, config)
                 control.approval_cleanup = decision == "reject"
                 if self.repo.secure_mode and decision == "approve":

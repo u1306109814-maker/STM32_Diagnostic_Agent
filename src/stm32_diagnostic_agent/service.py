@@ -7,6 +7,7 @@ from typing import Literal
 
 from langchain_core.runnables import RunnableConfig
 
+from stm32_diagnostic_agent.memory import MemoryAccess, MemoryService
 from stm32_diagnostic_agent.exceptions import BudgetExceeded, RequestError
 from stm32_diagnostic_agent.workflow.approval import Decision, verify_pending
 from stm32_diagnostic_agent.workflow.checkpoint import CheckpointError, thread_config
@@ -30,6 +31,7 @@ class ExecutionContext:
     task_id: str
     thread_id: str
     trace_id: str
+    device_id: str | None = None
 
     def __post_init__(self) -> None:
         """拒绝缺失或非字符串 ID。会话 ID 格式沿用检查点规则。"""
@@ -83,12 +85,13 @@ class SessionStatus:
 class AgentService:
     """复用一个带保存器的图。查询会话归属时使用宿主注入的可信解析器。"""
 
-    def __init__(self, workflow: AgentWorkflow, *, owner_of: Callable[[str], str | None]) -> None:
+    def __init__(self, workflow: AgentWorkflow, *, owner_of: Callable[[str], str | None], memory_authorizer=None) -> None:
         """接收已编译的图和会话归属查询函数。解析器应可并发调用，归属在会话期间固定。"""
         if not workflow.graph.checkpointer:
             raise AgentServiceError("checkpoint_required")
         self._workflow = workflow
         self._owner_of = owner_of
+        self._memory_authorizer = memory_authorizer
 
     def _authorized_config(self, context: ExecutionContext) -> RunnableConfig:
         """只为允许访问的会话组装内部配置。未知会话与其他用户会话使用同一拒绝码。"""
@@ -100,6 +103,25 @@ class AgentService:
         if owner != context.user_id:
             raise AgentServiceError("session_access_denied")
         return config
+
+    def _memory_access(self, context: ExecutionContext):
+        self._authorized_config(context)
+        if self._memory_authorizer is None:
+            raise AgentServiceError("memory_access_denied")
+
+        def authorized(bound):
+            self._authorized_config(bound)
+            return self._memory_authorizer(bound)
+
+        return MemoryAccess(context, authorized)
+
+    def memory(self, *, context: ExecutionContext) -> MemoryService:
+        store = self._workflow.graph.store
+        if store is None:
+            raise AgentServiceError("memory_disabled")
+        access = self._memory_access(context)
+        access.require()
+        return MemoryService(store, access)
 
     def invoke(
         self, task: AgentInput, *, context: ExecutionContext,
@@ -177,7 +199,10 @@ class AgentService:
                 emit("resumed")
 
         try:
-            state = operation(*args, progress=forward if progress is not None else None)
+            options = {"progress": forward if progress is not None else None}
+            if self._workflow.graph.store is not None:
+                options["memory_access"] = self._memory_access(context)
+            state = operation(*args, **options)
         except BudgetExceeded as error:
             status = "timed_out" if error.code == "task_timeout" else "budget_exhausted"
             emit("failed", status=status, reason=error.code)
