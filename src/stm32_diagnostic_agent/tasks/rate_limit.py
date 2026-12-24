@@ -6,6 +6,8 @@ import math
 
 import redis
 from redis.exceptions import RedisError
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 _FIXED_WINDOW_LUA = """
 local current = redis.call('INCR', KEYS[1])
@@ -57,6 +59,7 @@ class FixedWindowRateLimiter:
             max_connections=max_connections,
             socket_timeout=socket_timeout,
             socket_connect_timeout=socket_connect_timeout,
+            retry=Retry(NoBackoff(), 0),
             decode_responses=False,
         )
         self._client = redis.Redis(connection_pool=self._pool)
@@ -78,6 +81,12 @@ class FixedWindowRateLimiter:
             limit=self.limit,
             retry_after=retry_after,
         )
+
+    def is_ready(self) -> bool:
+        try:
+            return bool(self._client.ping())
+        except (RedisError, OSError):
+            return False
 
     def close(self) -> None:
         try:

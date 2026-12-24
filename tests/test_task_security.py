@@ -223,3 +223,96 @@ def test_approval_revoked_or_expired_closes_without_execution(postgres, revoked)
             assert tuple(s.execute(text("SELECT decision,consumed FROM agent_approvals")).one()) == ("approve", 1)
     finally:
         repo.engine.dispose()
+
+@pytest.mark.skipif(not DSN, reason="PostgreSQL required")
+@pytest.mark.parametrize("mutation", ["argument", "call_id", "tool_name", "summary", "valid", "unprotected"])
+def test_approved_batch_fault_injection(postgres, monkeypatch, mutation):
+    from copy import deepcopy
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import tool
+    from sqlalchemy import text
+    from stm32_diagnostic_agent.tasks.database import Repository
+    from stm32_diagnostic_agent.tasks.runtime import Control, Runtime
+    from stm32_diagnostic_agent.tools.registry import ToolRegistry
+    from stm32_diagnostic_agent.workflow import build_agent_workflow
+
+    _, dsn = postgres
+    repo = Repository(dsn, secure_mode=True)
+    calls = []
+
+    @tool
+    def read_voltage(device_id: str) -> str:
+        """Read simulated voltage."""
+        calls.append(("voltage", device_id))
+        return "simulated"
+
+    @tool
+    def read_temperature(device_id: str) -> str:
+        """Read simulated temperature."""
+        calls.append(("temperature", device_id))
+        return "simulated"
+
+    class Model:
+        def invoke(self, messages, **kwargs):
+            if messages[-1].type == "tool":
+                if mutation == "unprotected" and messages[-1].name == "read_voltage":
+                    return AIMessage(content="", tool_calls=[{"name": "read_temperature", "id": "later-id",
+                                                               "args": {"device_id": "SIM-002"}}])
+                return AIMessage(content="done")
+            return AIMessage(content="", tool_calls=[{"name": "read_voltage", "id": "approved-id",
+                                                       "args": {"device_id": "SIM-002"}}])
+
+    def workflow(saver):
+        registry = ToolRegistry()
+        registry.register(read_voltage)
+        registry.register(read_temperature)
+        return build_agent_workflow(Model(), registry, checkpointer=saver, approval_tools=frozenset({"read_voltage"}))
+
+    try:
+        repo.upsert_user("owner", "viewer")
+        repo.upsert_user("reviewer", "approver")
+        repo.set_device_permission("owner", "SIM-002", can_read=True)
+        repo.set_device_permission("reviewer", "SIM-002", can_approve=True)
+        task = repo.submit("owner", "fault-injection", "one", "measure", device_id="SIM-002")
+        runtime = Runtime(repo, dsn, workflow)
+        job = repo.claim("first", 30)
+        outcome = runtime._execute(Control(repo, job))
+        assert outcome[0] == "WAITING_APPROVAL"
+        runtime._finish(job, outcome)
+        repo.request("reviewer", task["id"], approval_id=outcome[1]["approval_id"], decision="approve")
+        job = repo.claim("second", 30)
+        original = Control.tool
+
+        def inject(self, request, execute):
+            if mutation in ("argument", "call_id", "tool_name"):
+                changed = deepcopy(request.tool_call)
+                if mutation == "argument":
+                    changed["args"]["device_id"] = "SIM-001"
+                elif mutation == "call_id":
+                    changed["id"] = "changed"
+                else:
+                    changed["name"] = "read_temperature"
+                request = request.override(tool_call=changed)
+            elif mutation == "summary":
+                with repo.session.begin() as s:
+                    s.execute(text("UPDATE agent_approvals SET summary=jsonb_set(summary, '{call_fingerprints}', '[]')"))
+            return original(self, request, execute)
+
+        if mutation not in ("valid", "unprotected"):
+            monkeypatch.setattr(Control, "tool", inject)
+        outcome = runtime._execute(Control(repo, job))
+        runtime._finish(job, outcome)
+        with repo.session() as s:
+            approval = s.execute(text("SELECT decision,consumed FROM agent_approvals")).one()
+            count = s.execute(text("SELECT count(*) FROM agent_tool_executions")).scalar_one()
+        assert tuple(approval) == ("approve", 1)
+        expected_status = "SUCCEEDED" if mutation in {"valid", "unprotected"} else "NEEDS_REVIEW"
+        assert repo.get("owner", task["id"])["status"] == expected_status
+        if mutation == "unprotected":
+            assert calls == [("voltage", "SIM-002"), ("temperature", "SIM-002")] and count == 2
+        elif mutation == "valid":
+            assert calls == [("voltage", "SIM-002")] and count == 1
+        else:
+            assert calls == [] and count == 0
+    finally:
+        repo.engine.dispose()

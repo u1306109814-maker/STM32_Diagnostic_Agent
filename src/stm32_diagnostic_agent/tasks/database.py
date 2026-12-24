@@ -437,6 +437,36 @@ class Repository:
             raise OwnershipLost()
         return found
 
+    def require_execution_access(self, session, task):
+        account = self._get_user(session, task["owner"])
+        permission = self._get_device_perm(session, task["owner"], task["device_id"])
+        if (not task["device_id"] or not account or not account["enabled"]
+                or not role_allows(account["role"], "diagnose_read")
+                or not permission or not permission["can_read"]):
+            raise OwnershipLost()
+
+    def check_event_access(self, owner, task_id):
+        """Read only the identity and device authorization fields for an SSE frame."""
+        with self.session() as session:
+            item = row(session, """
+                SELECT t.owner, t.device_id, u.enabled, u.role, p.can_read
+                FROM agent_tasks t JOIN agent_users u ON u.id=t.owner
+                JOIN agent_device_permissions p ON p.user_id=t.owner AND p.device_id=t.device_id
+                WHERE t.id=:id AND t.owner=:owner
+            """, {"id": task_id, "owner": owner})
+            if not item or not item["enabled"] or not item["can_read"] or not role_allows(item["role"], "diagnose_read"):
+                raise TaskError("access_revoked")
+
+    def is_ready(self):
+        with self.session() as session:
+            return session.execute(text("""
+                SELECT to_regclass('agent_tasks') IS NOT NULL
+                  AND to_regclass('agent_events') IS NOT NULL
+                  AND to_regclass('checkpoints') IS NOT NULL
+                  AND (NOT :secure OR (to_regclass('agent_users') IS NOT NULL
+                                   AND to_regclass('agent_device_permissions') IS NOT NULL))
+            """), {"secure": self.secure_mode}).scalar_one()
+
     def renew(self, job, lease):
         with self.session.begin() as s:
             try:

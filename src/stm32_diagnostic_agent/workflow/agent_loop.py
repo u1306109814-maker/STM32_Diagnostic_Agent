@@ -147,6 +147,8 @@ def _call_model(
     with observer.span("model", "llm_invoke", model_call=run.model_call_count, attempt=attempt):
         try:
             with execution_scope(run.execution):
+                if run.execution.control is not None:
+                    run.execution.control.admit()
                 bound = tools
                 if run.skills is not None and not run.skills.catalog:
                     bound = [tool for tool in tools if tool.name not in SKILL_TOOL_NAMES]

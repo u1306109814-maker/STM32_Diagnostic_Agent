@@ -6,11 +6,13 @@ from contextlib import asynccontextmanager
 import hmac
 import os
 import time
+import logging
+from collections import Counter
 from functools import partial
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import Response, StreamingResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -19,6 +21,7 @@ from stm32_diagnostic_agent.llm import LLMClient
 from stm32_diagnostic_agent.tasks.database import Repository, TaskError
 from stm32_diagnostic_agent.tasks.events import HEARTBEAT, RETRY, TERMINAL_STATUSES, encode_event, parse_cursor
 from stm32_diagnostic_agent.tasks.runtime import Runtime
+from stm32_diagnostic_agent.tasks.middleware import RequestTelemetry
 from stm32_diagnostic_agent.tools.catalog import create_tool_registry
 from stm32_diagnostic_agent.workflow import build_agent_workflow
 
@@ -54,6 +57,9 @@ class TaskService:
                 "approval_id": task["approval_id"] if task["status"] == "WAITING_APPROVAL" else None}
 
 
+logger = logging.getLogger(__name__)
+
+
 def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset(), redis_url=None, test_write_tools=frozenset()):
     secure = redis_url is not None
     if secure and not redis_url:
@@ -64,23 +70,33 @@ def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()
         limiter = None
         if secure:
             from stm32_diagnostic_agent.tasks.rate_limit import FixedWindowRateLimiter
-            limiter = FixedWindowRateLimiter(redis_url)
+            try:
+                limiter = FixedWindowRateLimiter(redis_url)
+            except Exception:
+                repo.engine.dispose()
+                raise
         app.state.limiter = limiter
         runtime = Runtime(repo, dsn, workflow_factory, side_effect_tools=side_effect_tools, test_write_tools=test_write_tools)
         app.state.tasks = TaskService(repo)
         read_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-sse-query")
         app.state.event_pool = read_pool
         app.state.event_slots = asyncio.Semaphore(2)
-        runtime.start()
+        app.state.runtime = runtime
         try:
+            runtime.start()
+            logger.info("worker_started worker_id=%s slots=%s", runtime.worker, runtime.slots)
             yield
         finally:
             def shutdown():
-                runtime.close()
-                read_pool.shutdown()
-                repo.engine.dispose()
-                if limiter is not None:
-                    limiter.close()
+                try:
+                    if runtime.thread.ident is not None:
+                        runtime.close()
+                finally:
+                    read_pool.shutdown()
+                    repo.engine.dispose()
+                    if limiter is not None:
+                        limiter.close()
+                    logger.info("worker_closed worker_id=%s", runtime.worker)
 
             close = asyncio.create_task(asyncio.to_thread(shutdown))
             cancelled = None
@@ -94,6 +110,47 @@ def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()
                 raise cancelled
 
     app = FastAPI(lifespan=lifespan)
+    app.state.metrics = Counter()
+    app.add_middleware(RequestTelemetry)
+
+    @app.get("/health/live")
+    def live():
+        return {"status": "live"}
+
+    @app.get("/health/ready")
+    def ready():
+        runtime = getattr(app.state, "runtime", None)
+        if runtime is None or not runtime.thread.is_alive() or runtime.shutdown.is_set():
+            return JSONResponse({"status": "unavailable", "runtime": "unavailable"}, status_code=503)
+        try:
+            database_ready = runtime.repo.is_ready()
+        except SQLAlchemyError:
+            database_ready = False
+        if not database_ready:
+            return JSONResponse({"status": "unavailable", "postgresql": "unavailable"}, status_code=503)
+        limiter = app.state.limiter
+        if limiter is not None and not limiter.is_ready():
+            return {"status": "degraded", "redis": "unavailable", "submit": "unavailable"}
+        return {"status": "ready"}
+
+    @app.get("/metrics")
+    def metrics(owner: Annotated[object, Depends(identity)]):
+        user = caller(owner)
+        if secure:
+            try:
+                with app.state.tasks.repo.session() as session:
+                    account = app.state.tasks.repo._get_user(session, user)
+            except SQLAlchemyError:
+                raise HTTPException(503, "task_storage_unavailable") from None
+            if not account or not account["enabled"] or account["role"] != "admin":
+                raise HTTPException(403, "metrics_forbidden")
+        runtime = app.state.runtime
+        return {"scope": "worker", "slots": runtime.slots, "slots_used": runtime.active_count,
+                "tasks_finished": runtime.finished_count, "result_recoveries": runtime.recovery_count,
+                **{key: app.state.metrics[key] for key in (
+                    "http_requests", "http_errors", "http_exceptions", "http_duration_seconds_sum",
+                    "sse_active", "sse_errors", "rate_limit_rejected",
+                )}}
 
     def caller(identity):
         if not secure:
@@ -115,7 +172,7 @@ def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()
             raise HTTPException(503, "task_storage_unavailable") from None
 
     @app.post("/tasks", status_code=202)
-    def submit(body: Submit, owner: Annotated[object, Depends(identity)],
+    def submit(body: Submit, request: Request, owner: Annotated[object, Depends(identity)],
                key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=200)]):
         user = caller(owner)
         if secure:
@@ -125,22 +182,30 @@ def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()
             except RateLimiterUnavailable:
                 raise HTTPException(503, "rate_limiter_unavailable") from None
             if not quota.allowed:
+                request.state.rate_limit_rejected = True
                 raise HTTPException(429, "rate_limited", headers={"Retry-After": str(quota.retry_after)})
         elif body.device_id is not None:
             raise HTTPException(422, "device_requires_secure_mode")
-        return call("submit", user, body.thread_id, key, body.query, device_id=body.device_id)
+        result = call("submit", user, body.thread_id, key, body.query, device_id=body.device_id)
+        request.state.task_id = result["task_id"]
+        return result
 
     @app.get("/tasks/{task_id}")
     def get(task_id: str, owner: Annotated[object, Depends(identity)]):
         return call("get", caller(owner), task_id)
 
     @app.post("/tasks/{task_id}/cancel", status_code=202)
-    def cancel(task_id: str, owner: Annotated[object, Depends(identity)]):
-        return call("request", caller(owner), task_id)
+    def cancel(task_id: str, request: Request, owner: Annotated[object, Depends(identity)]):
+        result = call("request", caller(owner), task_id)
+        request.state.task_id = result["task_id"]
+        return result
 
     @app.post("/tasks/{task_id}/approvals/{approval_id}", status_code=202)
-    def decide(task_id: str, approval_id: str, body: Decision, owner: Annotated[object, Depends(identity)]):
-        return call("request", caller(owner), task_id, approval_id=approval_id, decision=body.decision)
+    def decide(task_id: str, approval_id: str, body: Decision, request: Request,
+               owner: Annotated[object, Depends(identity)]):
+        result = call("request", caller(owner), task_id, approval_id=approval_id, decision=body.decision)
+        request.state.task_id = result["task_id"]
+        return result
 
     @app.get("/tasks/{task_id}/approvals/{approval_id}")
     def approval(task_id: str, approval_id: str, owner: Annotated[object, Depends(identity)]):
@@ -152,7 +217,7 @@ def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()
         await slots.acquire()
         try:
             repo = app.state.tasks.repo
-            operation = partial(repo.get, owner, task_id) if access_only else partial(
+            operation = partial(repo.check_event_access, owner, task_id) if access_only else partial(
                 repo.read_events, owner, task_id, cursor, validate=validate,
             )
             query = loop.run_in_executor(app.state.event_pool, operation)
@@ -212,6 +277,7 @@ def create_app(dsn, identity, workflow_factory, *, side_effect_tools=frozenset()
                     current, items = await read_events(user, task_id, position)
                 except (SQLAlchemyError, TaskError):
                     # The client can reconnect at its last successfully delivered ID.
+                    app.state.metrics["sse_errors"] += 1
                     return
 
         return StreamingResponse(stream(), media_type="text/event-stream", headers={

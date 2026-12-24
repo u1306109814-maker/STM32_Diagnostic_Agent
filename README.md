@@ -64,6 +64,14 @@ $py = '.\.venv\Scripts\python.exe'
 
 预配置用户和设备授权后，通过 `python -m stm32_diagnostic_agent.tasks.auth --user-id <用户ID> --ttl 300` 离线签发测试 JWT。任务需要显式传入 `device_id`。`create_local_app` 继续提供单身份兼容入口。初始化方式、审批请求和 SSE 示例见 [6.7 安全与权限开发记录](docs/6.7安全与权限开发记录.md)。
 
+### 健康检查与请求关联
+
+所有 HTTP 响应带有 `X-Request-ID`。日志记录路由模板、状态码、响应头就绪耗时和总连接时间。任务提交、审批及取消日志会关联 Task ID。
+
+- `GET /health/live` 检查进程能否响应。
+- `GET /health/ready` 检查 Runtime 和 PostgreSQL。Redis 不可用时返回 `degraded`，使现有查询和取消仍可达，新任务提交返回 503。
+- `GET /metrics` 返回处理该请求的 Worker 的 JSON 统计。安全入口要求启用的数据库管理员身份，本地兼容入口使用现有本地认证。指标只代表单 Worker。
+
 ### 进程内调用示例
 
 宿主使用现有 `build_agent_workflow()` 创建启用 Checkpointer 的工作流，在保存器的有效期内复用 `AgentService`。调用示例使用模拟模型，整个示例无需配置 LLM。
@@ -1422,3 +1430,4 @@ Rerank 的 `RERANK_ON_ERROR=rrf` 仍会显式降级，并通过 `rerank_status` 
 
 后续设备输入限定为模拟数据。当前 RAG 功能范围到带来源追溯的单次问答。
 原有 `python -m stm32_diagnostic_agent` 仍是初始化提示入口，本步未修改。
+第六章最终测试结果、审批边界和部署限制见[第六章验收报告](docs/第六章验收报告.md)。

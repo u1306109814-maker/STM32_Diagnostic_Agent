@@ -43,6 +43,8 @@ class Control:
         self.repo, self.job = repo, job
         self.test_write_tools = test_write_tools
         self.stop = Event()
+        self.approval_cleanup = False
+        self.approved_batch = []
         self.metadata = {"business_task_id": job["id"], "attempt_trace_id": job["trace"],
                          "execution_token": job["token"]}
 
@@ -73,12 +75,17 @@ class Control:
                 task = self.repo.guard(s, self.job)
                 if task["cancel"] and task["action"] != "CLOSE_APPROVAL":
                     raise ExecutionStopped()
+                if self.repo.secure_mode and not self.approval_cleanup and task["action"] != "CLOSE_APPROVAL":
+                    self.repo.require_execution_access(s, task)
         except (OwnershipLost, SQLAlchemyError):
             raise ExecutionStopped() from None
 
     def tool(self, request, execute):
         self.check()
         call = request.tool_call
+        expected = self.approved_batch[0] if self.approved_batch else None
+        if expected is not None and call_fingerprint(call) != expected:
+            raise ExecutionStopped()
         decision = None
         if self.repo.secure_mode:
             decision = validate_tool_call(
@@ -88,10 +95,12 @@ class Control:
                 test_write_tools=self.test_write_tools,
                 device_path=self.repo.device_path,
             )
-            if not decision.allowed:
+            inconsistent_effect = call["name"] in self.side_effect_tools and decision.required_permission != "write"
+            if not decision.allowed or inconsistent_effect:
+                code = "tool_effect_policy_mismatch" if inconsistent_effect else decision.code
                 request.runtime.context.tool_call_count += 1
                 return ToolMessage(
-                    content=json.dumps({"status": "error", "code": decision.code, "fatal": True}, ensure_ascii=False),
+                    content=json.dumps({"status": "error", "code": code, "fatal": True}, ensure_ascii=False),
                     name=call["name"],
                     tool_call_id=call["id"],
                     status="error",
@@ -100,8 +109,10 @@ class Control:
         # operation stable across resumes and bind it to the authorized arguments.
         payload = [self.job["id"], call["id"], call["name"], call["args"]]
         operation = sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-        data = {**self.job, "op": operation, "name": call["name"],
-                "side_effect": int(call["name"] in self.side_effect_tools)}
+        side_effect = call["name"] in self.side_effect_tools or bool(
+            decision and decision.required_permission == "write"
+        )
+        data = {**self.job, "op": operation, "name": call["name"], "side_effect": int(side_effect)}
         try:
             with self.repo.session.begin() as s:
                 task = self.repo.guard(s, self.job)
@@ -124,6 +135,8 @@ class Control:
                         grant = self.repo._get_device_perm(s, approval["approver_id"], task["device_id"]) if approval else None
                         bound = bool(approval and call_fingerprint(call) in
                                      ((approval["summary"] or {}).get("call_fingerprints") or []))
+                        if expected is not None and not bound:
+                            raise ExecutionStopped()
                         unexpired = bound and s.execute(
                             text("SELECT CAST(:exp AS timestamptz) > clock_timestamp()"),
                             {"exp": approval["expires_at"]},
@@ -145,11 +158,15 @@ class Control:
                 previous = row(s, "SELECT status,result FROM agent_tool_executions WHERE id=:op", data)
                 if previous:
                     if previous["status"] == "RECORDED":
+                        if expected is not None:
+                            self.approved_batch.pop(0)
                         return ToolMessage.model_validate(previous["result"])
                     raise ExecutionStopped()
                 s.execute(text("""INSERT INTO agent_tool_executions(id,task_id,name,status,token,side_effect)
                                   VALUES (:op,:id,:name,'IN_FLIGHT',:token,:side_effect)"""), data)
                 request.runtime.context.tool_call_count += 1
+                if expected is not None:
+                    self.approved_batch.pop(0)
             self.check()
             reply = execute(request)
             if self.repo.secure_mode and decision and decision.category == "local_device_lookup":
@@ -172,7 +189,8 @@ class Control:
                 s.execute(text("""UPDATE agent_tool_executions SET status=:state,result=CAST(:result AS jsonb)
                                   WHERE id=:op"""),
                           {**data, "state": status, "result": reply.model_dump_json()})
-            if status == "UNKNOWN" and call["name"] in self.side_effect_tools:
+            if status == "UNKNOWN" and side_effect:
+                logger.warning("tool_outcome_unknown task_id=%s trace_id=%s", self.job["id"], self.job["trace"])
                 raise ExecutionStopped()
             return reply
         except (OwnershipLost, SQLAlchemyError):
@@ -191,6 +209,9 @@ class Runtime:
         self.side_effect_tools = side_effect_tools
         self.test_write_tools = test_write_tools
         self.worker = uuid4().hex
+        self.active_count = 0
+        self.finished_count = 0
+        self.recovery_count = 0
         self.shutdown = Event()
         self.thread = Thread(target=self._dispatch, name="agent-dispatch")
 
@@ -211,8 +232,11 @@ class Runtime:
                     if future.done():
                         try:
                             self._finish(control.job, future.result())
+                            self.finished_count += 1
                         except Exception:
-                            logger.warning("Agent result requires recovery", exc_info=False)
+                            self.recovery_count += 1
+                            logger.warning("result_recovery task_id=%s trace_id=%s worker_id=%s",
+                                           control.job["id"], control.job["trace"], self.worker)
                         del active[future]
                     elif monotonic() >= due:
                         try:
@@ -233,8 +257,11 @@ class Runtime:
                             control = Control(self.repo, job, test_write_tools=self.test_write_tools)
                             control.side_effect_tools = self.side_effect_tools
                             active[pool.submit(self._execute, control)] = control, monotonic()
+                            logger.info("task_claimed task_id=%s thread_id=%s trace_id=%s worker_id=%s",
+                                        job["id"], job["thread_id"], job["trace"], self.worker)
                     except Exception:
                         logger.warning("Agent dispatcher database operation failed", exc_info=False)
+                self.active_count = len(active)
                 # Keep heartbeats alive during graceful shutdown until threads exit.
                 if active and self.shutdown.is_set():
                     Event().wait(self.poll)
@@ -254,6 +281,10 @@ class Runtime:
                 workflow = self.workflow_factory(saver)
                 service = AgentService(workflow, owner_of=lambda _: job["owner"])
                 decision = self._mark_started(job, workflow, config)
+                control.approval_cleanup = decision == "reject"
+                if self.repo.secure_mode and decision == "approve":
+                    approved_snapshot = workflow.get_state(config)
+                    control.approved_batch = [call_fingerprint(call) for call in pending_calls(approved_snapshot.values)]
                 binding = execution_control.set(control)
                 try:
                     if job["action"] == "INVOKE":
@@ -374,6 +405,8 @@ class Runtime:
                 sess = row(s, "SELECT owner, device_id FROM agent_sessions WHERE thread_id=:thread_id", task)
                 if not sess or sess["owner"] != task["owner"] or sess.get("device_id") != task["device_id"]:
                     raise OwnershipLost()
+                if job["action"] == "INVOKE":
+                    self.repo.require_execution_access(s, task)
             decision = None
             if job["action"] != "INVOKE":
                 approval = row(s, "SELECT * FROM agent_approvals WHERE id=:approval_id AND task_id=:id", job)
@@ -440,6 +473,8 @@ class Runtime:
                        "delay": 1 if outcome[0] == "REQUEUE" else 0})
             s.execute(text("UPDATE agent_attempts SET finished=clock_timestamp() WHERE trace=:trace"), job)
             self.repo.append_status_change(s, task, status)
+        logger.info("task_state task_id=%s thread_id=%s trace_id=%s worker_id=%s status=%s",
+                    job["id"], job["thread_id"], job["trace"], self.worker, status)
 
     def _reconcile_one(self):
         """Recover verified final or approval snapshots, never run graph nodes here."""
