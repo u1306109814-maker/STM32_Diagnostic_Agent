@@ -267,7 +267,7 @@ def model_skill_messages(state: dict, run: SkillsRun | None) -> list[BaseMessage
     if run is not None and run.catalog:
         if isinstance(projected[0], SystemMessage):
             projected[0] = projected[0].model_copy(update={"content": f"{projected[0].text}\n{_GUIDANCE}"})
-        catalog = HumanMessage(content=_catalog_json(run.catalog))
+        catalog = HumanMessage(content=_catalog_json(run.catalog), name="skills_catalog")
         projected.insert(start, catalog)
     return projected
 

@@ -232,6 +232,8 @@ def test_real_peer_diagnostics_and_model_call_ids_are_redacted(peer, stdio_proce
     assert output["trace"][0]["call_id"] == output["tool_results"][0]["call_id"]
     assert output["tool_results"][0]["code"] == "invalid_arguments"
     body = json.loads(llm.invoke.call_args.args[0][-1].content)
+    freshness = body.pop("freshness")
+    assert freshness["status"] == "unknown" and freshness["sampled_at"] is None
     assert body == {"device_id": "SIM-002", "simulated": True, "voltage_v": 2.8, "unit": "V",
                     "mcp_source": {"server": "mcp_device", "tool": "read_voltage"}}
     assert [json.loads(line) for line in journal.read_text().splitlines()] == [["read_voltage", {"device_id": "SIM-002"}]]

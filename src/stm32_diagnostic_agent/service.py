@@ -142,7 +142,8 @@ class AgentService:
     ) -> AgentOutput:
         """恢复所属会话的待审批任务。审批 ID、决定、预算及工具契约由原工作流校验。"""
         config = self._authorized_config(context)
-        return self._execute(context, self._workflow.resume, config, approval_id, decision, progress=progress)
+        return self._execute(context, self._workflow.resume, config, approval_id, decision,
+                             progress=progress, use_memory=decision != "reject")
 
     def get_status(self, *, context: ExecutionContext) -> SessionStatus:
         """读取最新状态，仅在持久化中断通过恢复校验后公开审批 ID。"""
@@ -172,6 +173,7 @@ class AgentService:
     def _execute(
         self, context: ExecutionContext, operation: Callable[..., AgentWorkflowState], *args,
         progress: Callable[[ServiceEvent], None] | None,
+        use_memory: bool = True,
     ) -> AgentOutput:
         """执行或恢复一段任务，收敛公开结果及进度。每次调用独立维护事件序号。"""
         sink = progress
@@ -200,8 +202,10 @@ class AgentService:
 
         try:
             options = {"progress": forward if progress is not None else None}
-            if self._workflow.graph.store is not None:
-                options["memory_access"] = self._memory_access(context)
+            if use_memory and self._workflow.graph.store is not None:
+                access = self._memory_access(context)
+                access.require()
+                options["memory_access"] = access
             state = operation(*args, **options)
         except BudgetExceeded as error:
             status = "timed_out" if error.code == "task_timeout" else "budget_exhausted"

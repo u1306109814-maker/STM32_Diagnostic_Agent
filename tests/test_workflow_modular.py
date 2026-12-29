@@ -345,6 +345,7 @@ def test_real_client_reuses_structured_parser_and_raw_usage(settings, monkeypatc
     assert report.execution.token_usage.total_tokens == 3
     assert model.with_structured_output.call_args.args == (DiagnosisAnalysis,)
     assert model.with_structured_output.call_args.kwargs["method"] == "json_mode"
+    assert model.with_structured_output.call_args.kwargs["max_tokens"] == 16_000
 
 
 def test_output_validation_preserves_real_parallel_checks(monkeypatch):

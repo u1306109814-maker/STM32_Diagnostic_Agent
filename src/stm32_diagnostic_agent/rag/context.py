@@ -51,8 +51,14 @@ class ContextBuilder:
             hit = chunk.hit
             label = f"S{len(rows) + 1}"
             location = {key: hit.metadata[key] for key in _LOCATION_FIELDS if hit.metadata.get(key) is not None}
+            payload = {"id": label, "text": hit.text, "location": location}
+            if chunk.equivalent_hits:
+                payload["equivalent_locations"] = [
+                    {key: other.metadata[key] for key in _LOCATION_FIELDS if other.metadata.get(key) is not None}
+                    for other in chunk.equivalent_hits
+                ]
             row = json.dumps(
-                {"id": label, "text": hit.text, "location": location},
+                payload,
                 ensure_ascii=False, separators=(",", ":"),
             )
             added = len(row) + bool(rows)
@@ -60,7 +66,13 @@ class ContextBuilder:
                 omitted.append(hit.chunk_id)
                 continue
             rows.append(row)
-            sources[label] = SourceReference(label, hit.chunk_id, deepcopy(hit.metadata))
+            metadata = deepcopy(hit.metadata)
+            if chunk.equivalent_hits:
+                metadata["equivalent_sources"] = [
+                    {"chunk_id": other.chunk_id, "metadata": deepcopy(other.metadata)}
+                    for other in chunk.equivalent_hits
+                ]
+            sources[label] = SourceReference(label, hit.chunk_id, metadata)
             body_chars += len(hit.text)
             context_chars += added
         return BuiltContext("[" + ",".join(rows) + "]", sources, body_chars, context_chars, tuple(omitted))

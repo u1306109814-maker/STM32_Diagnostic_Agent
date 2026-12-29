@@ -18,6 +18,7 @@ from langgraph.types import Command, RetryPolicy, StateSnapshot
 from langsmith import tracing_context
 
 from stm32_diagnostic_agent.memory import MemoryAccess
+from stm32_diagnostic_agent.context import CONTEXT_TEMPLATE_VERSION
 from stm32_diagnostic_agent.config import ExecutionSettings
 from stm32_diagnostic_agent.exceptions import BudgetExceeded, LLMError
 from stm32_diagnostic_agent.execution import Execution, execution_control, execution_scope
@@ -67,6 +68,8 @@ class AgentRun:
     mcp_manifest: dict | None = None
     skills: SkillsRun | None = None
     memory_access: MemoryAccess | None = None
+    memory_reference: dict | None = None
+    memory_reference_until: float = 0
 
     def bind_mcp_tools(self, tools: list[BaseTool]) -> None:
         """保留运行时工具，审批只持久化名称与模型及结果契约的摘要。"""
@@ -255,7 +258,7 @@ class AgentWorkflow:
         memory_access: MemoryAccess | None = None,
     ) -> AgentWorkflowState:
         """运行一个任务片段，为中断和恢复各自创建独立的追踪对象。"""
-        metadata = {}
+        metadata = {"context_template_version": CONTEXT_TEMPLATE_VERSION}
         if self.graph.checkpointer is not None:
             thread_id = config["configurable"]["thread_id"]
             metadata["thread_ref"] = sha256(thread_id.encode("ascii")).hexdigest()[:24]
@@ -280,6 +283,9 @@ class AgentWorkflow:
             config = {**config, "metadata": {**config.get("metadata", {}), **control.metadata}}
             run.execution.remaining()
             control.admit()
+        config = {**(config or {}), "metadata": {
+            **(config or {}).get("metadata", {}), "context_template_version": CONTEXT_TEMPLATE_VERSION,
+        }}
         if budget is not None:
             run.restore(budget, previous)
         # 自动追踪会捕获原始输入及子调用。云端选项使用下方独立的安全投影。

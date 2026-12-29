@@ -38,7 +38,7 @@ def test_complete_message_identity(monkeypatch, settings):
     monkeypatch.setattr(client_module, "create_chat_model", Mock(return_value=model))
     messages = [SystemMessage(content="系统消息"), HumanMessage(content="用户消息")]
     assert LLMClient(settings).invoke(messages) is response
-    model.invoke.assert_called_once_with(messages)
+    model.invoke.assert_called_once_with(messages, max_tokens=16_000)
 
 
 @pytest.mark.parametrize("messages", [[], ["plain text"], [HumanMessage(content="输入"), {}]])
@@ -97,6 +97,7 @@ def test_real_chatopenai_with_mock_transport(monkeypatch, settings):
         assert request.headers["authorization"] == f"Bearer {settings.api_key.get_secret_value()}"
         body = json.loads(request.content)
         assert body["model"] == settings.model
+        assert body.get("max_completion_tokens", body.get("max_tokens")) == 16_000
         assert [message["role"] for message in body["messages"]] == ["system", "user"]
         assert body["messages"][1]["content"] == "模拟输入"
         assert request.extensions["timeout"]["read"] == settings.timeout

@@ -134,6 +134,17 @@ def test_sdk_batch_protocol_with_mock_transport(monkeypatch, embedding_settings)
     assert [request["input"] for request in requests] == [["模拟 A"], ["模拟 B"]]
 
 
+def test_embedding_filters_sensitive_text_before_sdk(monkeypatch, embedding_settings):
+    model = Mock()
+    model.embed_documents.return_value = [[1.0, 2.0, 3.0, 4.0]]
+    monkeypatch.setattr(embedding_module, "OpenAIEmbeddings", Mock(return_value=model))
+    original = "电压诊断 api_key=sk-test-only-1234567890 手机号13800138000"
+    assert EmbeddingClient(embedding_settings).embed_query(original) == [1, 2, 3, 4]
+    sent = model.embed_documents.call_args.args[0][0]
+    assert "sk-test-only-1234567890" not in sent and "13800138000" not in sent
+    assert "电压诊断" in sent
+
+
 @pytest.mark.parametrize(("kind", "expected"), [("timeout", "timeout"), ("connection", "connection"), (401, "authentication"), (429, "rate_limit"), (500, "api_status"), ("unknown", "unexpected"), ("init", "client_init")])
 def test_embedding_errors_do_not_leak(monkeypatch, embedding_settings, caplog, kind, expected):
     """注入包含测试秘密的错误，验证错误分类、日志及公开 traceback 不泄露。"""

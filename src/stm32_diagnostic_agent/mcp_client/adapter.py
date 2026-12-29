@@ -18,6 +18,7 @@ from pydantic import ValidationError as InputValidationError
 from stm32_diagnostic_agent.exceptions import ConfigurationError, ErrorKind, RequestError
 from stm32_diagnostic_agent.execution import current_execution
 from stm32_diagnostic_agent.mcp_client.client import ConnectionError, ProtocolError, RequestTimeout
+from stm32_diagnostic_agent.mcp_client.freshness import reading_freshness
 from stm32_diagnostic_agent.tools.devices import DeviceIdInput
 from stm32_diagnostic_agent.tools.registry import ToolRegistry
 
@@ -102,7 +103,8 @@ def _public_reading(name: str, content: dict, device_id: str) -> dict:
         or content.get("device_id", device_id) != device_id
     ):
         raise RequestError("MCP 模拟读数或设备编号无效。", code="mcp_invalid_result")
-    data = {field: reading, "simulated": True}
+    data = {field: reading, "simulated": True,
+            "freshness": reading_freshness(name, content.get("sampled_at"))}
     if "device_id" in content:
         data["device_id"] = device_id
     if field in ("temperature_c", "voltage_v") and "unit" in content:
@@ -151,8 +153,10 @@ def _adapt_tool(tool: Tool, name: str, source: str, call: Callable[[str, dict], 
         content = result.structured_content
         execution = current_execution()
         control = execution.control if execution is not None else None
-        if control is not None and control.repo.secure_mode and not isinstance(content, dict):
-            raise RequestError("Structured MCP device response required.", code="mcp_invalid_result")
+        if control is not None and control.repo.secure_mode and (
+            not isinstance(content, dict) or content.get("device_id") != arguments["device_id"]
+        ):
+            raise RequestError("Structured MCP device identity required.", code="mcp_invalid_result")
         if isinstance(content, dict):
             _bound_result(content)
         if output_validator is not None and (content is None or not output_validator.is_valid(content)):

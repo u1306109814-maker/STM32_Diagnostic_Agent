@@ -64,11 +64,62 @@ def test_dynamic_discovery_authorization_schema_and_structured_result():
                 with pytest.raises(RequestError) as error:
                     tool.invoke(args)
                 assert error.value.kind is ErrorKind.INVALID_ARGUMENTS
-            assert tool.invoke({"device_id": "SIM-002"}) == {
+            result = tool.invoke({"device_id": "SIM-002"})
+            freshness = result.pop("freshness")
+            assert freshness["status"] == "unknown" and freshness["sampled_at"] is None
+            assert freshness["received_at"] and freshness["ttl_seconds"] == 30
+            assert result == {
                 "voltage_v": 2.8, "simulated": True, "mcp_source": {"server": "mcp_device", "tool": "read_voltage"},
             }
         assert registry.list_tools() == [local]
     assert calls == [("read_voltage", {"device_id": "SIM-002"})] * 2
+
+
+def test_adapter_rejects_expired_sampling_time():
+    from datetime import datetime, timedelta, timezone
+
+    registry = ToolRegistry()
+    sample = datetime.now(timezone.utc) - timedelta(seconds=1)
+
+    def call(name, args):
+        return CallToolResult(content=[], structured_content={
+            "device_id": args["device_id"], "voltage_v": 2.8, "simulated": True,
+            "sampled_at": sample.isoformat(),
+        })
+
+    with registered_mcp_tools(registry, [device_tool()], call):
+        reading = registry.get("mcp_device__read_voltage")
+        data = reading.invoke({"device_id": "SIM-002"})
+        assert data["freshness"]["status"] == "fresh"
+        assert data["freshness"]["sampled_at"] == sample.isoformat()
+        sample -= timedelta(seconds=60)
+        with pytest.raises(RequestError) as error:
+            reading.invoke({"device_id": "SIM-002"})
+        assert error.value.code == "mcp_stale_result"
+
+
+@pytest.mark.parametrize("device_id", [None, "SIM-001", "SIM-002"])
+def test_secure_adapter_requires_matching_response_identity(monkeypatch, device_id):
+    from types import SimpleNamespace
+    from stm32_diagnostic_agent.mcp_client import adapter
+
+    monkeypatch.setattr(adapter, "current_execution", lambda: SimpleNamespace(
+        control=SimpleNamespace(repo=SimpleNamespace(secure_mode=True)),
+    ))
+    body = {"voltage_v": 2.8, "simulated": True}
+    if device_id is not None:
+        body["device_id"] = device_id
+    registry = ToolRegistry()
+    with registered_mcp_tools(registry, [device_tool()], lambda *_: CallToolResult(
+        content=[], structured_content=body,
+    )):
+        if device_id == "SIM-002":
+            result = registry.get("mcp_device__read_voltage").invoke({"device_id": "SIM-002"})
+            assert result["device_id"] == "SIM-002" and result["voltage_v"] == 2.8
+            return
+        with pytest.raises(RequestError) as error:
+            registry.get("mcp_device__read_voltage").invoke({"device_id": "SIM-002"})
+        assert error.value.code == "mcp_invalid_result"
 
 
 def test_registration_namespace_and_collision_are_atomic():

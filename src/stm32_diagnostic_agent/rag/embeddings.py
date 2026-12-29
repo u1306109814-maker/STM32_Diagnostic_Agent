@@ -6,9 +6,11 @@ import math
 import httpx
 from langchain_core.embeddings import Embeddings
 from langchain_openai import OpenAIEmbeddings
+from langsmith import tracing_context
 from openai import APIError, APIStatusError
 
 from stm32_diagnostic_agent.exceptions import BudgetExceeded, ErrorKind, RequestError
+from stm32_diagnostic_agent.context import redact_external_text
 from stm32_diagnostic_agent.execution import request_failure, request_with_retry
 from stm32_diagnostic_agent.rag.settings import EmbeddingSettings
 
@@ -66,7 +68,7 @@ class EmbeddingClient(Embeddings):
         vectors = []
         dimension = self.settings.dimension
         for start in range(0, len(texts), self.settings.batch_size):
-            batch = texts[start:start + self.settings.batch_size]
+            batch = [redact_external_text(text) for text in texts[start:start + self.settings.batch_size]]
             rows = self._embed_batch(batch)
             dimension = validate_vectors(rows, len(batch), dimension)
             vectors.extend(rows)
@@ -79,7 +81,8 @@ class EmbeddingClient(Embeddings):
             return self._model.embed_documents(batch, **({"timeout": timeout} if timeout is not None else {}))
 
         try:
-            return request_with_retry("embedding", self.settings.timeout, request)
+            with tracing_context(enabled=False, parent=False):
+                return request_with_retry("embedding", self.settings.timeout, request)
         except BudgetExceeded:
             raise
         except Exception as error:

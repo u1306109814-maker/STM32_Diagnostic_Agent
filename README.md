@@ -1431,3 +1431,5 @@ Rerank 的 `RERANK_ON_ERROR=rrf` 仍会显式降级，并通过 `rerank_status` 
 后续设备输入限定为模拟数据。当前 RAG 功能范围到带来源追溯的单次问答。
 原有 `python -m stm32_diagnostic_agent` 仍是初始化提示入口，本步未修改。
 第六章最终测试结果、审批边界和部署限制见[第六章验收报告](docs/第六章验收报告.md)。
+
+第八章统一 ContextBuilder 覆盖普通及结构化模型调用、RAG 和 Agent 工作流，默认 128K 窗口、100K 输入预算与 16K 输出上限。正式多 Worker 部署目标为 Linux Python 3.12，原生 Windows 四 Worker 关闭仍有已知限制。源码审查、测试和归档说明见[第八章验收报告](docs/第八章验收报告.md)。

@@ -72,6 +72,10 @@ def test_protocol_and_selection(hybrid, settings):
     assert item.hit.keyword.score == 3.1 and item.hit.score == 0.03
     assert item.rerank == RankedScore(1, 0.9, "cohere_relevance") and item.retrieval_rank == 2
     assert result.ranked[2].hit.metadata == {"source": "a.md", "section_path": ["标题"], "page": None}
+    assert [hit.chunk_id for hit in item.equivalent_hits] == ["a"]
+    from stm32_diagnostic_agent.rag.context import ContextBuilder
+    context = ContextBuilder().build(result.results)
+    assert context.sources["S1"].metadata["equivalent_sources"][0]["chunk_id"] == "a"
 
 
 def test_disabled_empty_and_top_k(hybrid):
@@ -86,6 +90,21 @@ def test_disabled_empty_and_top_k(hybrid):
     reranker.rerank.assert_not_called()
     with pytest.raises(ValueError):
         RerankedRetriever(hybrid, ResultControls(enabled=True))
+
+
+def test_rerank_redacts_query_and_document(settings):
+    def respond(request):
+        body = json.loads(request.content)
+        assert "sk-test-only-1234567890" not in body["query"]
+        assert "13800138000" not in body["documents"][0]
+        assert "诊断" in body["query"] and "电压" in body["documents"][0]
+        return httpx.Response(200, json={"results": [{"index": 0, "relevance_score": 0.9}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        result = CohereReranker(settings, client).rerank(
+            "诊断 api_key=sk-test-only-1234567890", ["电压 手机号13800138000"],
+        )
+    assert result[0].index == 0
 
 
 @pytest.mark.parametrize("rows", [
@@ -109,7 +128,11 @@ def test_invalid_results_error_or_fallback(hybrid, settings, rows):
         options = ResultControls(enabled=True, on_error="rrf", score_threshold=1, top_k=1)
         output = RerankedRetriever(hybrid, options, adapter).search("问题")
         assert output.status == "fallback" and output.error_code == "invalid_response"
-        assert output.results == output.before[:1] and output.results[0].rerank is None
+        assert len(output.results) == 1
+        assert output.results[0].hit is output.before[0].hit
+        assert output.results[0].retrieval_rank == output.before[0].retrieval_rank
+        assert output.results[0].rerank is None
+        assert [hit.chunk_id for hit in output.results[0].equivalent_hits] == ["b"]
 
 
 @pytest.mark.parametrize(("failure", "code"), [("timeout", "timeout"), ("connection", "request"), ("status", "http_status")])

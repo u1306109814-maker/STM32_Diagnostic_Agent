@@ -7,6 +7,7 @@ from typing import Protocol
 import httpx
 
 from stm32_diagnostic_agent.exceptions import ErrorKind, RequestError
+from stm32_diagnostic_agent.context import redact_external_text
 from stm32_diagnostic_agent.execution import request_failure, request_with_retry
 from stm32_diagnostic_agent.rag.rerank_settings import CohereSettings
 
@@ -54,7 +55,8 @@ class _HttpReranker:
             response = self.client.post(
                 f"{str(self.settings.base_url).rstrip('/')}{self.endpoint}",
                 headers={"Authorization": f"Bearer {self.settings.api_key.get_secret_value()}"},
-                json={"model": self.settings.model, "query": query, "documents": list(documents),
+                  json={"model": self.settings.model, "query": redact_external_text(query),
+                        "documents": [redact_external_text(text) for text in documents],
                       "top_n": len(documents)},
                 timeout=self.settings.timeout if timeout is None else timeout, follow_redirects=False,
             )

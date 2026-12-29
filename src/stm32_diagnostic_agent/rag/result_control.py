@@ -19,6 +19,7 @@ class RankedChunk:
     hit: RetrievalResult
     retrieval_rank: int
     rerank: RankedScore | None = None
+    equivalent_hits: tuple[RetrievalResult, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,15 @@ class RerankedRetriever:
             used_chars += len(text)
             if len(selected) == self.controls.top_k:
                 break
+        if self.controls.deduplicate:
+            selected = [
+                replace(item, equivalent_hits=tuple(
+                    other.hit for other in ranked
+                    if other.hit.chunk_id != item.hit.chunk_id and other.hit.text == item.hit.text
+                    and (other.rerank is None or self.controls.score_threshold is None
+                         or other.rerank.score >= self.controls.score_threshold)
+                )) for item in selected
+            ]
         if fallback is not None:
             return ControlledResults(
                 before, ranked, selected, used_chars, status, fallback.code, str(fallback),

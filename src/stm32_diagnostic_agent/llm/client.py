@@ -19,6 +19,7 @@ from openai import (
 from pydantic import BaseModel
 
 from stm32_diagnostic_agent.config import LLMSettings
+from stm32_diagnostic_agent.context import ContextBuilder
 from stm32_diagnostic_agent.exceptions import BudgetExceeded, ErrorKind, LLMError
 from stm32_diagnostic_agent.execution import request_failure, request_with_retry, retry_after_seconds
 
@@ -49,10 +50,11 @@ def create_chat_model(settings: LLMSettings) -> ChatOpenAI:
 class LLMClient:
     """持有一个 ChatOpenAI 实例；在 Agent 任务内共用请求预算。"""
 
-    def __init__(self, settings: LLMSettings) -> None:
+    def __init__(self, settings: LLMSettings, *, context_builder: ContextBuilder | None = None) -> None:
         """接收已校验配置并创建模型；不连接设备或发送模型请求。"""
         self._settings = settings
         self._model = create_chat_model(settings)
+        self.context_builder = context_builder or ContextBuilder()
 
     def invoke(
         self, messages: Sequence[BaseMessage], *, tools: Sequence[BaseTool] | None = None,
@@ -65,11 +67,19 @@ class LLMClient:
         """
         if not messages or not all(isinstance(message, BaseMessage) for message in messages):
             raise ValueError("messages 必须是非空的 BaseMessage 序列")
+        context = self.context_builder.build(messages, tools=tools or ())
+        messages = context.messages
+        output_limit = self.context_builder.budget.output_reserve
+        if output_limit <= 0:
+            raise LLMError("没有可用的输出预算", code="context_budget_exceeded")
+        logger.debug("context input_tokens=%s counter=%s limit=%s",
+                     context.input_tokens, context.counter_mode, context.input_limit)
 
         def request(timeout: float | None) -> AIMessage:
             """选择本轮模型绑定并传入任务允许的超时时间。"""
             model = self._model.bind_tools(list(tools)) if tools else self._model
-            response = model.invoke(list(messages), **({"timeout": timeout} if timeout is not None else {}))
+            response = model.invoke(list(messages), max_tokens=output_limit,
+                                    **({"timeout": timeout} if timeout is not None else {}))
             if not isinstance(response, AIMessage):
                 raise LLMError("LLM 返回类型错误，预期为 AIMessage", code="invalid_response")
             return response
@@ -85,12 +95,20 @@ class LLMClient:
             raise ValueError("messages 必须是非空的 BaseMessage 序列")
         if method not in ("json_mode", "function_calling"):
             raise ValueError("不支持的结构化输出方式")
+        context = self.context_builder.build(messages, schema=schema)
+        messages = context.messages
+        output_limit = self.context_builder.budget.output_reserve
+        if output_limit <= 0:
+            raise LLMError("没有可用的输出预算", code="context_budget_exceeded")
+        logger.debug("context input_tokens=%s counter=%s limit=%s",
+                     context.input_tokens, context.counter_mode, context.input_limit)
 
         def request(timeout: float | None) -> _Schema:
             """生成结构化结果，拒绝解析失败或已知不完整的响应。"""
             try:
                 wrapped = self._model.with_structured_output(
-                    schema, method=method, include_raw=True, **({"timeout": timeout} if timeout is not None else {}),
+                    schema, method=method, include_raw=True, max_tokens=output_limit,
+                    **({"timeout": timeout} if timeout is not None else {}),
                 )
                 result = wrapped.invoke(list(messages))
             except NotImplementedError as error:

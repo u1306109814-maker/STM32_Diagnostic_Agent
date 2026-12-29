@@ -7,6 +7,7 @@ from typing import Literal
 from langchain_core.messages import AIMessage, BaseMessage
 
 from stm32_diagnostic_agent.exceptions import ConfigurationError, LLMError
+from stm32_diagnostic_agent.context import ContextBuilder as ModelContextBuilder
 from stm32_diagnostic_agent.rag.citations import Citations, validate_citations
 from stm32_diagnostic_agent.rag.context import BuiltContext, ContextBuilder
 from stm32_diagnostic_agent.rag.embeddings import EmbeddingError
@@ -79,6 +80,10 @@ class RAGAnswerer:
             )
         context = self.context_builder.build(retrieval.results)
         submitted = {source.chunk_id for source in context.sources.values()}
+        submitted.update(
+            equivalent["chunk_id"] for source in context.sources.values()
+            for equivalent in source.metadata.get("equivalent_sources", ())
+        )
         diagnostics = RAGDiagnostics(
             selected_body_chars=retrieval.used_chars, sent_body_chars=context.body_chars,
             context_chars=context.context_chars, omitted_chunk_ids=context.omitted_chunk_ids,
@@ -101,7 +106,8 @@ class RAGAnswerer:
         messages = build_rag_messages(question, context)
         diagnostics = replace(diagnostics, prompt_chars=sum(len(message.content) for message in messages))
         try:
-            response = self.invoke(messages)
+            projected = ModelContextBuilder().build(messages)
+            response = self.invoke(list(projected.messages))
             if response.response_metadata.get("finish_reason") in ("length", "content_filter"):
                 raise LLMError("模型回答未完整结束", code="incomplete_answer")
             answer = response.text.strip()

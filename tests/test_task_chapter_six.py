@@ -424,6 +424,7 @@ def test_secure_worker_kill_unknown_operation_and_sse(postgres):
 
 @pytest.mark.skipif(not DSN or not REDIS, reason="PostgreSQL and Redis required")
 def test_actual_secure_factory_four_worker_smoke(postgres, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
     import httpx
     import re
     import signal
@@ -431,8 +432,10 @@ def test_actual_secure_factory_four_worker_smoke(postgres, monkeypatch, tmp_path
     import sys
     import time
     from tests.test_task_security import SETTINGS
+    from stm32_diagnostic_agent.tasks.memory_store import initialize_memory_store
 
     _, dsn = postgres
+    initialize_memory_store(dsn)
     repo = __import__("stm32_diagnostic_agent.tasks.database", fromlist=["Repository"]).Repository(dsn, secure_mode=True)
     repo.upsert_user("smoke", "viewer")
     repo.set_device_permission("smoke", "SIM-002", can_read=True)
@@ -448,42 +451,59 @@ def test_actual_secure_factory_four_worker_smoke(postgres, monkeypatch, tmp_path
     monkeypatch.setattr(socket.socket, "connect", connect)
     env = os.environ.copy()
     env.update(STM32_TASK_DSN=dsn, STM32_TASK_REDIS_URL=REDIS, STM32_TASK_JWT_SECRET=SETTINGS.secret,
-               STM32_TASK_JWT_ISSUER=SETTINGS.issuer, STM32_TASK_JWT_AUDIENCE=SETTINGS.audience)
-    log = (tmp_path / "uvicorn.log").open("w", encoding="utf8")
-    process = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "stm32_diagnostic_agent.tasks.api:create_secure_app",
-         "--factory", "--host", address[0], "--port", str(port), "--workers", "4", "--log-level", "info"],
-        stdout=log, stderr=subprocess.STDOUT, env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-    )
+               STM32_TASK_JWT_ISSUER=SETTINGS.issuer, STM32_TASK_JWT_AUDIENCE=SETTINGS.audience,
+               STM32_TASK_MEMORY="1")
     try:
-        worker_ids = set()
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            output = (tmp_path / "uvicorn.log").read_text(encoding="utf8", errors="replace")
-            worker_ids = set(re.findall(r"Started server process \[(\d+)\]", output))
-            if len(worker_ids) == 4 and output.count("Application startup complete") >= 4:
-                break
-            time.sleep(0.1)
-        else:
-            pytest.fail("four workers did not start")
-        assert len(worker_ids) == 4
-        from stm32_diagnostic_agent.tasks.auth import JWTSettings, issue_jwt
-        settings = JWTSettings(SETTINGS.secret, SETTINGS.issuer, SETTINGS.audience)
-        with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=5) as client:
-            assert client.get("/health/live").status_code == 200
-            assert client.get("/health/ready").json()["status"] == "ready"
-            assert client.get("/tasks/missing").status_code == 401
-            assert client.get("/tasks/missing", headers={"Authorization": "Bearer " + issue_jwt("smoke", settings)}).status_code == 404
+        for cycle in range(2):
+            log_name = f"uvicorn-{cycle}.log"
+            log = (tmp_path / log_name).open("w", encoding="utf8")
+            process = subprocess.Popen(
+                [sys.executable, "-m", "uvicorn", "stm32_diagnostic_agent.tasks.api:create_secure_app",
+                 "--factory", "--host", address[0], "--port", str(port), "--workers", "4", "--log-level", "info"],
+                stdout=log, stderr=subprocess.STDOUT, env=env,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+                start_new_session=os.name != "nt",
+            )
+            try:
+                worker_ids = set()
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    output = (tmp_path / log_name).read_text(encoding="utf8", errors="replace")
+                    worker_ids = set(re.findall(r"Started server process \[(\d+)\]", output))
+                    if len(worker_ids) == 4 and output.count("Application startup complete") >= 4:
+                        break
+                    time.sleep(0.1)
+                else:
+                    pytest.fail("four workers did not start")
+                assert len(worker_ids) == 4
+                from stm32_diagnostic_agent.tasks.auth import JWTSettings, issue_jwt
+                settings = JWTSettings(SETTINGS.secret, SETTINGS.issuer, SETTINGS.audience)
+                with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=5) as client:
+                    assert client.get("/health/live").status_code == 200
+                    assert client.get("/health/ready").json()["status"] == "ready"
+                    assert client.get("/tasks/missing").status_code == 401
+                    assert client.get("/tasks/missing", headers={"Authorization": "Bearer " + issue_jwt("smoke", settings)}).status_code == 404
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        assert list(pool.map(lambda _: client.get("/health/ready").status_code, range(24))) == [200] * 24
+            finally:
+                previous = signal.signal(signal.SIGBREAK, signal.SIG_IGN) if os.name == "nt" else None
+                try:
+                    if process.poll() is None:
+                        process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    if os.name == "nt":
+                        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                       capture_output=True, check=False)
+                    else:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=5)
+                    raise
+                finally:
+                    if os.name == "nt":
+                        signal.signal(signal.SIGBREAK, previous)
+                    log.close()
+            assert process.returncode == 0
+            assert (tmp_path / log_name).read_text(encoding="utf8", errors="replace").count("Finished server process") >= 4
     finally:
-        previous = signal.signal(signal.SIGBREAK, signal.SIG_IGN)
-        process.send_signal(signal.CTRL_BREAK_EVENT)
-        try:
-            process.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-        signal.signal(signal.SIGBREAK, previous)
-        log.close()
         repo.engine.dispose()
-    assert process.returncode == 0
-    assert (tmp_path / "uvicorn.log").read_text(encoding="utf8", errors="replace").count("Finished server process") >= 4
